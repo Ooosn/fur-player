@@ -1,9 +1,9 @@
 // Page logic: loading, interface, camera, interaction tools, frame loop. GPU work is in renderer.js, names and defaults
 // in config.js.
-import { FurRenderer } from './renderer.js?v=23';
-import { Orbit, sub, norm, add, scl } from './camera.js?v=23';
-import * as C from './config.js?v=23';
-import { SKIN_DEFAULT } from './skin.js?v=23';
+import { FurRenderer } from './renderer.js?v=24';
+import { Orbit, sub, norm, add, scl } from './camera.js?v=24';
+import * as C from './config.js?v=24';
+import { SKIN_DEFAULT } from './skin.js?v=24';
 
 const $ = (id) => document.getElementById(id);
 const qs = new URLSearchParams(location.search);
@@ -445,7 +445,7 @@ async function main() {
   sizeCanvas(); resetCamera();
   $('loading').style.display = 'none';
   requestAnimationFrame(loop);
-  window.fur = { rnd, st, orbit, compareTips, setTool, tch, setDirty: () => { dirty = true; } };     // for testing from the console
+  window.fur = { rnd, st, orbit, compareTips, bench, setTool, tch, setDirty: () => { dirty = true; } };     // for testing from the console
 }
 
 // interface preview without WebGPU (?ui=preview): the page, its panels and the tool cursors over a still of the dog
@@ -609,14 +609,22 @@ let last = performance.now(), lastDraw = 0, fpsN = 0, fpsT = 0, slowSince = 0, f
 function loop(now) {
   requestAnimationFrame(loop);
   if (document.hidden) return;
+  frame(now);
+}
+// one pass of the frame loop; force: draw now whatever changed (bench)
+function frame(now, force = false) {
   const spinning = orbit.step();
   if (tch.wantDepth) requestHit();
   // the fur keeps moving while it is touched and for a few seconds after (the motion may be paused)
   const live = !!st.tool && st.dyn && (tch.pressing || now - tch.lastAct < C.TOOL_GAIN.settle * 1000);
-  const busy = st.playing || dirty || spinning || pickReq || rnd.goal !== null || rnd.pendingReset || live;
-  if (!busy || now - lastDraw < 1000 / 61) return;
-  const dt = Math.min(0.1, (now - last) / 1000); last = now; lastDraw = now; dirty = false;
-  fpsN++; fpsT += dt;
+  const changed = dirty || spinning || pickReq || rnd.goal !== null || rnd.pendingReset || live;
+  if (!force && (!(st.playing || changed) || now - lastDraw < 1000 / 61)) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now; fpsT += dt;
+  // playing with nothing else changing: draw only when the clip reaches its next frame (a 30 fps clip on a 60 Hz
+  // screen used to be drawn twice per frame)
+  if (!force && !changed && acc + dt * (st.slow ? 0.25 : 1) * 30 < 1) { acc += dt * (st.slow ? 0.25 : 1) * 30; return; }
+  lastDraw = now; dirty = false;
+  fpsN++;
   if (fpsT > 0.5) {
     const f = (fpsN / fpsT).toFixed(0);
     $('fpsv').textContent = `${f} fps · GPU ${rnd.gpuMs.toFixed(1)} ms · ${rnd.W}×${rnd.H}`;
@@ -661,6 +669,33 @@ function loop(now) {
     if (rnd.gpuMs > 30) { if (!slowSince) slowSince = now; if (now - slowSince > 3000 && st.level < QUALITY.length - 1) { st.level++; slowSince = 0; } }
     else slowSince = 0;
   }
+}
+
+// GPU time per part of the fur draw (timestamp queries), median over n frames redrawn in place;
+// infra: true = v24 draw, false = v23 draw (page opened with ?infra=ab), undefined = current
+// play: advance the clip by one frame per draw (dynamics included); wall = submit to GPU done per frame
+async function bench(n = 60, infra, play = false) {
+  if (infra !== undefined) rnd.infra = infra;
+  if (!rnd.ts) return { error: 'no GPU timestamps: open the page with ?timing (and a browser that offers timestamp-query)' };
+  const rows = [], walls = [];
+  const playing = st.playing; st.playing = play;
+  for (let k = 0; rows.length < n && k < 4 * n + 20; k++) {      // frames drawn directly (no rAF: hidden pages)
+    const seq = rnd.ts.seq || 0;
+    dirty = true; if (play) acc = 1;
+    const t0 = performance.now();
+    frame(t0, true);
+    await rnd.device.queue.onSubmittedWorkDone();
+    const wall = performance.now() - t0;
+    if ((rnd.ts.seq || 0) === seq) continue;
+    const t = await rnd.ts.last;
+    if (k >= 5) { rows.push(t); walls.push(wall); }
+  }
+  st.playing = playing;
+  walls.sort((a, b) => a - b);
+  const med = (key) => { const v = rows.map((r) => r[key]).sort((a, b) => a - b); return +v[v.length >> 1].toFixed(3); };
+  return { path: rnd.infra ? 'v24' : 'v23', play, frames: rows.length, W: rnd.W, H: rnd.H, drawn: rnd.drawn,
+    wall: +walls[walls.length >> 1].toFixed(3),
+    body: med('body'), strands: med('strands'), sort: med('sort'), splat: med('splat'), total: med('total') };
 }
 
 // compare the browser dynamics with an H100 run (debug_ref/), e.g. fur.compareTips('debug_ref/tips_mocap_gallop_turn.npy', [10, 30])

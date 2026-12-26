@@ -1,9 +1,10 @@
 // Everything on the GPU: buffers, pipelines, the guide dynamics, and one frame of drawing (one or two screen
 // regions, each with its own view: fur render, Gaussians or kernels). No DOM here.
-import * as S from './shaders.js?v=23';
-import { rebuild } from './dyn.js?v=23';
-import { looseSkin, SKIN_DEFAULT } from './skin.js?v=23';
-import { buildFree } from './free.js?v=23';
+import * as S from './shaders.js?v=24';
+import * as S2 from './shaders_infra.js?v=24';
+import { rebuild } from './dyn.js?v=24';
+import { looseSkin, SKIN_DEFAULT } from './skin.js?v=24';
+import { buildFree } from './free.js?v=24';
 
 export const HOLD = 45;                  // rest frames after a clip, the fur settles (motion_run.py --extra-rest-frames 45)
 const DSTRIDE = 256;                     // dynamic uniform stride
@@ -28,6 +29,17 @@ function buildStrandData(man, f) {
     for (let k = 0; k < 4; k++) d[b + 23 + k] = sh[4 * r + k];
     d[b + 27] = fr[2 * r]; d[b + 28] = fr[2 * r + 1];
   }
+  const gw = new Uint32Array(f.gauss), df = new Float32Array(d.buffer);
+  const h16 = new Float32Array(65536); for (let h = 0; h < 65536; h++) h16[h] = f16(h);
+  for (let r = 0; r < R; r++) {
+    let reach = 0, lmax = 0, wmax = 0;
+    for (let g = goff[r]; g < goff[r + 1]; g++) {
+      const w = gw[3 * g + 1], l = Math.abs(h16[w & 0xffff]), wd = Math.abs(h16[w >>> 16]);
+      reach += l; if (l > lmax) lmax = l; if (wd > wmax) wmax = wd;
+    }
+    const b = r * S.STRAND_STRIDE;
+    df[b + 29] = reach; df[b + 30] = lmax; df[b + 31] = wmax;
+  }
   return { d, goff };
 }
 
@@ -37,16 +49,28 @@ export class FurRenderer {
   static async create(adapter, man, files, canvas) {
     const lim = adapter.limits;
     const R = man.counts.roots, N = man.counts.gaussians;
-    const need = Math.max(N * 32, R * S.STRAND_STRIDE * 4, files.gauss.byteLength);
+    // ?infra=1 (default): the v24 draw; 0: the v23 draw; ab: both (switch with fur.rnd.infra) for A/B checks.
+    // ?limits=default: ask for WebGPU's default limits only (what every phone has), to check the v24 draw fits them.
+    // ?timing (or ?infra=ab): GPU timestamps per pass (fur.bench) and frame capture (fur.rnd.grab); off by default.
+    const q = new URLSearchParams(location.search);
+    const mode = q.get('infra') ?? '1';
+    const debug = mode === 'ab' || q.has('timing');
+    const paths = mode === 'ab' ? ['v23', 'v24'] : mode === '0' ? ['v23'] : ['v24'];
+    const defaults = q.get('limits') === 'default';
+    const rec = paths.includes('v23') ? N * 32 : Math.max(N * 4 * S2.RECG_WORDS, (S2.keyBase(N) + N) * 4);
+    const need = Math.max(rec, R * S.STRAND_STRIDE * 4, files.gauss.byteLength);
+    if (defaults && need > 128 * 1024 * 1024) { const e = new Error('buffer limit'); e.code = 'tooBig'; e.need = Math.round(need / 1e6); e.have = 134; throw e; }
     if (lim.maxStorageBufferBindingSize < need || lim.maxBufferSize < need) {
       const e = new Error('buffer limit'); e.code = 'tooBig'; e.need = Math.round(need / 1e6); e.have = Math.round(lim.maxStorageBufferBindingSize / 1e6); throw e;
     }
     const feats = adapter.features.has('float32-filterable') ? ['float32-filterable'] : [];
-    const device = await adapter.requestDevice({ requiredFeatures: feats, requiredLimits: {
+    if (debug && adapter.features.has('timestamp-query')) feats.push('timestamp-query');
+    const device = await adapter.requestDevice({ requiredFeatures: feats, requiredLimits: defaults ? {} : {
       maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize, maxBufferSize: lim.maxBufferSize,
       maxStorageBuffersPerShaderStage: Math.min(lim.maxStorageBuffersPerShaderStage, 10),
       maxComputeWorkgroupsPerDimension: lim.maxComputeWorkgroupsPerDimension } });
     const r = new FurRenderer();
+    r.paths = paths; r.infra = paths.includes('v24'); r.defaults = defaults; r.debug = debug;
     await r.init(device, man, files, canvas);
     return r;
   }
@@ -56,7 +80,8 @@ export class FurRenderer {
     const R = this.R = man.counts.roots, N = this.N = man.counts.gaussians, K = this.K = man.guides.count;
     this.ctx = canvas.getContext('webgpu');
     this.format = navigator.gpu.getPreferredCanvasFormat();
-    this.ctx.configure({ device, format: this.format, alphaMode: 'opaque' });
+    this.ctx.configure({ device, format: this.format, alphaMode: 'opaque',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | (this.debug ? GPUTextureUsage.COPY_SRC : 0) });
     this.canvas = canvas;
     const BU = GPUBufferUsage;
     this.BU = BU;
@@ -113,10 +138,19 @@ export class FurRenderer {
     // dynamic buffers
     this.bGst = empty(S.GSTATE.total * K * 4);
     this.bCoef = empty(K * 10 * 4);
-    this.bRecs = empty(N * 32);
-    this.bKeys = empty(N * 4);
+    const v23 = this.paths.includes('v23'), v24 = this.paths.includes('v24');
+    if (v23) { this.bRecs = empty(N * 32); this.bKeys = empty(N * 4); }
+    // v24: 2D records (16 B per Gaussian); colour, opacity and z (12 B) followed by the sort keys (from keyBase)
+    if (v24) { this.bRecG = empty(N * 4 * S2.RECG_WORDS); this.bRecC = empty((S2.keyBase(N) + N) * 4); }
     this.bSorted = empty(N * 4);
     this.bScratch = empty((S.NBINS + 64) * 4);
+    // GPU time per part of a frame (side 0): body pass, strand pass, sort, splat pass (timestamp-query, if offered)
+    if (device.features.has('timestamp-query')) {
+      this.ts = { qs: device.createQuerySet({ type: 'timestamp', count: 8 }), busy: false,
+        res: device.createBuffer({ size: 64, usage: BU.QUERY_RESOLVE | BU.COPY_SRC }),
+        rb: device.createBuffer({ size: 64, usage: BU.MAP_READ | BU.COPY_DST }) };
+    }
+    this.passMs = null;
     this.bBlocks = empty(256 * 4);
     this.bIndirect = empty(8 * 4, BU.STORAGE | BU.INDIRECT);
     this.bFrame = [empty(FRAME_BYTES, BU.UNIFORM), empty(FRAME_BYTES, BU.UNIFORM)];
@@ -176,12 +210,14 @@ export class FurRenderer {
     this.pProj = cp(S.PROJECT, 'project', PL(this.layProj));
     this.pRest = cp(S.REST_DISTANCE, 'rest', PL(this.layProj));
     this.pRot = cp(S.ROTVEC, 'rotvec');
-    this.pStr = cp(S.STRANDS, 'strands');
+    if (this.paths.includes('v23')) this.pStr = cp(S.STRANDS, 'strands');
     const scanMod = mod(S.SCAN, 'scan');
     this.layScan = device.createBindGroupLayout({ entries: [0, 1, 2].map((b) => ({ binding: b, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } })) });
     this.pScan = ['reduce', 'top', 'down'].map((e) => device.createComputePipeline({ layout: PL(this.layScan), compute: { module: scanMod, entryPoint: e } }));
+    const v23 = this.paths.includes('v23'), v24 = this.paths.includes('v24');
     this.pScat = cp(S.SCATTER, 'scatter');
-    this.pPick = cp(S.PICK, 'pick');
+    if (v23) this.pPick = cp(S.PICK, 'pick');
+    if (v24) { this.pStr2 = cp(S2.STRANDS2, 'strands2'); this.pPick2 = cp(S2.PICK2, 'pick2'); }
     const depth = (write, compare) => ({ format: 'depth24plus', depthWriteEnabled: write, depthCompare: compare });
     const premul = { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
       alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
@@ -191,16 +227,27 @@ export class FurRenderer {
     this.pBg = rp('bg', backMod, 'vs_bg', 'fs_bg', [{ format }, { format: 'r32float' }], 'triangle-list', depth(false, 'always'));
     this.pShadow = rp('shadow', backMod, 'vs_shadow', 'fs_shadow', [{ format, blend: premul }, { format: 'r32float', writeMask: 0 }], 'triangle-list', depth(false, 'always'));
     this.pBody = rp('body', bodyMod, 'vs', 'fs', [{ format }, { format: 'r32float' }], 'triangle-list', depth(true, 'less-equal'));
-    this.pSplat = rp('splat', splatMod, 'vs', 'fs', [{ format, blend: premul }], 'triangle-strip', depth(false, 'always'));
+    if (v23) this.pSplat = rp('splat', splatMod, 'vs', 'fs', [{ format, blend: premul }], 'triangle-strip', depth(false, 'always'));
+    if (v24) this.pSplat2 = rp('splat2', mod(S2.SPLAT2, 'splat2'), 'vs', 'fs', [{ format, blend: premul }], 'triangle-strip', depth(false, 'always'));
     this.pLines = rp('lines', linesMod, 'vs', 'fs', [{ format }], 'line-list', depth(false, 'less-equal'));
     // bind groups that never change
     const bg = (pipe, entries, layout) => device.createBindGroup({ layout: layout || pipe.getBindGroupLayout(0),
       entries: entries.map(([binding, res]) => ({ binding, resource: res.createView ? res.createView() : { buffer: res } })) });
     this.bg = bg;
     this.bgScan = bg(null, [[0, this.bScratch], [1, this.bBlocks], [2, this.bIndirect]], this.layScan);
-    this.bgScat = bg(this.pScat, [[0, this.bCount], [1, this.bKeys], [2, this.bScratch], [3, this.bSorted]]);
-    this.bgPick = [0, 1].map((p) => bg(this.pPick, [[0, this.bPickU[p]], [1, this.bRecs], [2, this.bKeys], [3, this.bPickBest]]));
-    this.bgSplat = [0, 1].map((i) => bg(this.pSplat, [[0, this.bFrame[i]], [1, this.bRecs], [2, this.bSorted]]));
+    if (v23) {
+      this.bgScat = bg(this.pScat, [[0, this.bCount], [1, this.bKeys], [2, this.bScratch], [3, this.bSorted]]);
+      this.bgPick = [0, 1].map((p) => bg(this.pPick, [[0, this.bPickU[p]], [1, this.bRecs], [2, this.bKeys], [3, this.bPickBest]]));
+      this.bgSplat = [0, 1].map((i) => bg(this.pSplat, [[0, this.bFrame[i]], [1, this.bRecs], [2, this.bSorted]]));
+    }
+    if (v24) {
+      this.bgScat2 = device.createBindGroup({ layout: this.pScat.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: this.bCount } },
+        { binding: 1, resource: { buffer: this.bRecC, offset: S2.keyBase(this.N) * 4, size: this.N * 4 } },
+        { binding: 2, resource: { buffer: this.bScratch } }, { binding: 3, resource: { buffer: this.bSorted } }] });
+      this.bgPick2 = [0, 1].map((p) => bg(this.pPick2, [[0, this.bPickU[p]], [1, this.bRecG], [2, this.bRecC], [3, this.bPickBest]]));
+      this.bgSplat2 = [0, 1].map((i) => bg(this.pSplat2, [[0, this.bFrame[i]], [1, this.bRecG], [2, this.bRecC], [3, this.bSorted]]));
+    }
     this.bgBg = [0, 1].map((i) => bg(this.pBg, [[0, this.bFrame[i]]]));
     this.bgShadow = [0, 1].map((i) => bg(this.pShadow, [[0, this.bFrame[i]]]));
   }
@@ -333,8 +380,10 @@ export class FurRenderer {
   // ------------------------------------------------------------------------------------------- targets
   makeStrandBG() {
     if (!this.texZ || !this.clip) return;
-    this.bgStr = [0, 1].map((i) => this.bg(this.pStr, [[0, this.bFrame[i]], [1, this.clip.bJoints], [2, this.bStrand], [3, this.bGauss],
+    if (this.pStr) this.bgStr = [0, 1].map((i) => this.bg(this.pStr, [[0, this.bFrame[i]], [1, this.clip.bJoints], [2, this.bStrand], [3, this.bGauss],
       [4, this.bGst], [5, this.bRecs], [6, this.bKeys], [7, this.bScratch], [8, this.texZ], [9, this.bSOut]]));
+    if (this.pStr2) this.bgStr2 = [0, 1].map((i) => this.bg(this.pStr2, [[0, this.bFrame[i]], [1, this.clip.bJoints], [2, this.bStrand], [3, this.bGauss],
+      [4, this.bGst], [5, this.bRecG], [6, this.bRecC], [7, this.bScratch], [8, this.texZ], [9, this.bSOut]]));
   }
   resize(W, H) {
     if (W === this.W && H === this.H) return;
@@ -440,10 +489,17 @@ export class FurRenderer {
     const fi = Math.min(this.frame, c.F - 1);
     const lift = c.cen[3 * fi + 2] - c.restCen[2];
     const strength = 0.42 * Math.max(0.25, Math.min(1, 1 - lift / 0.5));
-    const view = this.ctx.getCurrentTexture().createView();
+    const tex = this.ctx.getCurrentTexture(), view = tex.createView();
     const fy = o.fy, zc = o.dist;
     let pickSide = -1, statsCopied = false;
     if (o.pick && !this.pickBusy) pickSide = o.sides.findIndex((s) => o.pick[0] >= s.x0 && o.pick[0] < s.x1);
+    const v24 = this.infra && !!this.pStr2;
+    const pStr = v24 ? this.pStr2 : this.pStr, bgStr = v24 ? this.bgStr2 : this.bgStr;
+    const pScat = this.pScat, bgScat = v24 ? this.bgScat2 : this.bgScat;
+    const pPick = v24 ? this.pPick2 : this.pPick, bgPick = v24 ? this.bgPick2 : this.bgPick;
+    const pSplat = v24 ? this.pSplat2 : this.pSplat, bgSplat = v24 ? this.bgSplat2 : this.bgSplat;
+    const timed = this.ts && !this.ts.busy;
+    const tsw = (i, a) => (timed && i === 0 ? { timestampWrites: { querySet: this.ts.qs, beginningOfPassWriteIndex: a, endOfPassWriteIndex: a + 1 } } : {});
     o.sides.forEach((sd, i) => {
       const fu = new Uint32Array(this.frameBuf), ff = new Float32Array(this.frameBuf);
       ff.set(o.cam.m, 0);
@@ -467,7 +523,7 @@ export class FurRenderer {
       const first = i === 0;
       // backdrop, shadow, body
       {
-        const rp = enc.beginRenderPass({
+        const rp = enc.beginRenderPass({ ...tsw(i, 0),
           colorAttachments: [{ view, clearValue: { r: 1, g: 1, b: 1, a: 1 }, loadOp: first ? 'clear' : 'load', storeOp: 'store' },
             { view: this.texZ.createView(), clearValue: { r: 1e30, g: 0, b: 0, a: 0 }, loadOp: first ? 'clear' : 'load', storeOp: 'store' }],
           depthStencilAttachment: { view: this.texDepth.createView(), depthClearValue: 1, depthLoadOp: first ? 'clear' : 'load', depthStoreOp: 'store' } });
@@ -479,29 +535,31 @@ export class FurRenderer {
       }
       if (sd.fur) {
         enc.clearBuffer(this.bScratch, 0, S.NBINS * 4);
-        const ps = enc.beginComputePass();
-        ps.setPipeline(this.pStr); ps.setBindGroup(0, this.bgStr[i]); ps.dispatchWorkgroups(Math.ceil(R / 64));
+        const pa = enc.beginComputePass(tsw(i, 2));
+        pa.setPipeline(pStr); pa.setBindGroup(0, bgStr[i]); pa.dispatchWorkgroups(Math.ceil(R / 64));
+        pa.end();
+        const ps = enc.beginComputePass(tsw(i, 4));
         ps.setBindGroup(0, this.bgScan);
         ps.setPipeline(this.pScan[0]); ps.dispatchWorkgroups(256);
         ps.setPipeline(this.pScan[1]); ps.dispatchWorkgroups(1);
         ps.setPipeline(this.pScan[2]); ps.dispatchWorkgroups(256);
-        ps.setPipeline(this.pScat); ps.setBindGroup(0, this.bgScat); ps.dispatchWorkgroups(Math.ceil(N / 256));
+        ps.setPipeline(pScat); ps.setBindGroup(0, bgScat); ps.dispatchWorkgroups(Math.ceil(N / 256));
         if (pickSide === i) {
           device.queue.writeBuffer(this.bPickBest, 0, new Uint32Array([0, 0xffffffff, 0, 0]));
           for (const p of [0, 1]) {
             const ab = new ArrayBuffer(16); new Uint32Array(ab)[0] = N; new Float32Array(ab).set([o.pick[0], o.pick[1]], 1); new Uint32Array(ab)[3] = p;
             device.queue.writeBuffer(this.bPickU[p], 0, ab);
           }
-          for (const p of [0, 1]) { ps.setPipeline(this.pPick); ps.setBindGroup(0, this.bgPick[p]); ps.dispatchWorkgroups(Math.ceil(N / 256)); }
+          for (const p of [0, 1]) { ps.setPipeline(pPick); ps.setBindGroup(0, bgPick[p]); ps.dispatchWorkgroups(Math.ceil(N / 256)); }
         }
         ps.end();
         if (!statsCopied && !this.statsBusy) { enc.copyBufferToBuffer(this.bIndirect, 0, this.rbStats, 0, 32); statsCopied = true; }
       }
       {
-        const rp = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: 'load', storeOp: 'store' }],
+        const rp = enc.beginRenderPass({ ...tsw(i, 6), colorAttachments: [{ view, loadOp: 'load', storeOp: 'store' }],
           depthStencilAttachment: { view: this.texDepth.createView(), depthLoadOp: 'load', depthStoreOp: 'store' } });
         rp.setScissorRect(sx, 0, sw, H);
-        if (sd.fur) { rp.setPipeline(this.pSplat); rp.setBindGroup(0, this.bgSplat[i]); rp.drawIndirect(this.bIndirect, 0); }
+        if (sd.fur) { rp.setPipeline(pSplat); rp.setBindGroup(0, bgSplat[i]); rp.drawIndirect(this.bIndirect, 0); }
         if (sd.kernels) { rp.setPipeline(this.pLines); rp.setBindGroup(0, c.bgLines[i]); rp.draw(2 * K); }
         rp.end();
       }
@@ -513,7 +571,33 @@ export class FurRenderer {
     // body depth around the pointer (canvas pixels), for the hand and the dryer
     this.lastFy = o.fy;
     const depthReq = o.depthAt ? this.depthCopy(enc, o.depthAt, o.cam, o.fy) : null;
+    const stamp = timed && o.sides[0].fur;
+    if (stamp) { enc.resolveQuerySet(this.ts.qs, 0, 8, this.ts.res, 0); enc.copyBufferToBuffer(this.ts.res, 0, this.ts.rb, 0, 64); }
+    let grab = null;      // pixels of this frame, copied in its own command buffer (fur.rnd.grab())
+    if (this.grabReq) {
+      const row = Math.ceil(W * 4 / 256) * 256;
+      grab = { buf: device.createBuffer({ size: row * H, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }), row, res: this.grabReq };
+      this.grabReq = null;
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: grab.buf, bytesPerRow: row }, [W, H]);
+    }
     device.queue.submit([enc.finish()]);
+    if (stamp) {
+      this.ts.busy = true; this.ts.seq = (this.ts.seq || 0) + 1;
+      this.ts.last = this.ts.rb.mapAsync(GPUMapMode.READ).then(() => {
+        const t = new BigInt64Array(this.ts.rb.getMappedRange().slice(0)); this.ts.rb.unmap(); this.ts.busy = false;
+        const ms = (a) => Number(t[a + 1] - t[a]) / 1e6;
+        this.passMs = { body: ms(0), strands: ms(2), sort: ms(4), splat: ms(6), total: Number(t[7] - t[0]) / 1e6, path: v24 ? 'v24' : 'v23' };
+        return this.passMs;
+      });
+    }
+    if (grab) {
+      grab.buf.mapAsync(GPUMapMode.READ).then(() => {
+        const src = new Uint8Array(grab.buf.getMappedRange()), px = new Uint8Array(W * H * 4);
+        for (let y = 0; y < H; y++) px.set(src.subarray(y * grab.row, y * grab.row + W * 4), y * W * 4);
+        grab.buf.unmap(); grab.buf.destroy();
+        grab.res({ W, H, px, bgra: this.format === 'bgra8unorm', path: v24 ? 'v24' : 'v23' });
+      });
+    }
     if (depthReq) this.depthRead(depthReq);
     if (!this.gpuBusy) {
       this.gpuBusy = true; const t0 = performance.now();
@@ -679,6 +763,12 @@ export class FurRenderer {
     const world = [0, 1, 2].map((i) => cam.pos[i] + X * cam.x[i] + Y * cam.y[i] + z * cam.f[i]);
     return { world, ray: cam.f };
   }
+  // pixels of the next drawn frame (A/B checks): resolves with { W, H, px (RGBA or BGRA bytes), bgra, path }
+  grab() {
+    if (!this.debug) return Promise.reject(new Error('open the page with ?infra=ab or ?timing'));
+    return new Promise((res) => { this.grabReq = res; });
+  }
+
   // strand and Gaussian behind a Gaussian index (CPU tables)
   describe(gid) {
     const goff = this.goff; let lo = 0, hi = this.R;

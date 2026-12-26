@@ -2,7 +2,7 @@
 
 Real-time player for a reconstructed dog coat: 600,000 fur strands drawn as 7.3 million strand-aligned 3D Gaussians,
 with live fur dynamics, motion-captured motions and a stroking tool. It runs in the browser with WebGPU (Chrome or Edge
-113 or later; a desktop GPU is recommended). The page loads about 180 MB of data.
+113 or later, Safari 26 or later; a desktop GPU is recommended). The page loads about 180 MB of data.
 
 To run it locally, serve this folder, for example `python -m http.server 8000`, and open http://localhost:8000/.
 
