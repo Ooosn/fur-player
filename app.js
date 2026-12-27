@@ -626,7 +626,7 @@ function wire() {
   $('repair').onchange = () => { rnd.applyRepair($('repair').checked); dirty = true; };
   $('envturn').oninput = () => { st.turn = +$('envturn').value; $('envturn_v').textContent = `${st.turn}°`; dirty = true; };
   $('follow').onchange = () => { st.follow = $('follow').checked; dirty = true; };
-  $('quality').onchange = () => { st.quality = $('quality').value; st.level = best = 1; slow = quick = 0; dirty = true; };
+  $('quality').onchange = () => { st.quality = $('quality').value; st.level = 1; slow = quick = retryAt = 0; retryGap = 5000; dirty = true; };
   window.addEventListener('resize', () => { dirty = true; if (st.toolPanel) buildTools(); });
   $('tpclose').onclick = () => { st.toolPanel = false; buildTools(); };
   window.addEventListener('keydown', (e) => {
@@ -648,7 +648,7 @@ function wire() {
 }
 
 // ------------------------------------------------------------------------------------------------ frame loop
-let last = performance.now(), lastDraw = 0, fpsN = 0, fpsT = 0, slow = 0, quick = 0, best = 1, born = 0, behind = 0, idle = true;
+let last = performance.now(), lastDraw = 0, fpsN = 0, fpsT = 0, slow = 0, quick = 0, retryAt = 0, retryGap = 5000, born = 0, behind = 0, idle = true;
 // the screen's own rhythm: every refresh is used up to about 110 Hz, every second one at 120 or 144 Hz (never a fixed
 // limit in ms: 60/s on a 90 Hz screen came out as every second refresh, 45/s)
 let tick = 1000 / 60, every = 1, seen = 0; const ticks = [];
@@ -725,15 +725,16 @@ function frame(now, force = false) {
     bodyRgb: hexToRgba8(st.bodyHex) });
   const u = rnd.frame / Math.max(1, rnd.total - 1);
   $('pfill').style.width = `calc((100% - 16px) * ${u})`; $('phead').style.left = `calc(8px + (100% - 16px) * ${u})`;     // track inset 8 px (style.css)
-  // automatic quality: a step down after a dozen slow frames, a step up after a hundred quick ones; a level that proved
-  // too slow is not tried again. The first 1.5 s (uploads, first use of the shaders) do not count
+  // automatic quality: a step down after a dozen slow frames, a step up after a hundred quick ones. After a step down the
+  // better level is tried again after 5 s, 10 s, 20 s ... (a page behind others measures slow on any card). The first 1.5 s (uploads, first use of the shaders) do not count
   born ||= now;
   if (st.quality === 'auto' && !force && now - born > 1500 && rnd.gpuMs > 0) {
     const g = rnd.gpuMs;
-    slow = g > 20 ? slow + 1 : 0; quick = g < 12 ? quick + 1 : 0;
+    slow = g > 20 ? slow + 1 : 0; quick = g < 17 ? quick + 1 : 0;
     if (slow > (g > 60 ? 5 : 12) && st.level < QUALITY.length - 1) {
-      best = st.level + 1; st.level += g > 60 && st.level < 3 ? 2 : 1; slow = quick = 0; rnd.gpuMs = 0;
-    } else if (quick > 100 && st.level > best) { st.level--; slow = quick = 0; rnd.gpuMs = 0; }
+      st.level += g > 60 && st.level < 3 ? 2 : 1; slow = quick = 0; rnd.gpuMs = 0;
+      retryAt = now + retryGap; retryGap = Math.min(2 * retryGap, 300000);
+    } else if (quick > 100 && st.level > 1 && now > retryAt) { st.level--; slow = quick = 0; rnd.gpuMs = 0; }
   }
 }
 
