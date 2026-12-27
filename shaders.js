@@ -294,16 +294,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // the ground: the tip stays above it, and fur between body and ground may lie flat against the skin
   let tz = gst[${GSTATE.xstar}u * D.K + 3u * k + 2u];
   var pressed = 0.0;
-  if (D.collide == 1u) {
-    e.z = max(e.z, D.ground - tz);
-    pressed = clamp((D.ground - tz) * 100.0, 0.0, 1.0);
-  }
   var d = vec3<f32>(v[3], v[4], v[5]);
-  let isact = max(max(abs(e.x), abs(e.y)), abs(e.z)) > 0.0;
   let rb = ${GSTATE.Rk}u * D.K + 9u * k;
   let R = mat3x3<f32>(vec3<f32>(gst[rb], gst[rb + 1u], gst[rb + 2u]), vec3<f32>(gst[rb + 3u], gst[rb + 4u], gst[rb + 5u]),
                       vec3<f32>(gst[rb + 6u], gst[rb + 7u], gst[rb + 8u]));
   let p0 = gs3(k, 3u); let p1 = gs3(k, 6u);
+  if (D.collide == 1u) {
+    // where the captured motion takes the body itself into the ground (the tail of the sitting dog) there is nothing to rest on
+    let sunk = max(D.ground - 0.011 - tz - rmul(R, p0 - p1).z, 0.0);
+    let floor_ = D.ground - 4.0 * sunk;
+    e.z = max(e.z, floor_ - tz);
+    pressed = clamp((floor_ - tz) * 100.0, 0.0, 1.0);
+  }
+  let isact = max(max(abs(e.x), abs(e.y)), abs(e.z)) > 0.0;
   var y = p1 + rtmul(R, e);
   if (D.collide == 1u) {
     let f0 = sdf_dist(y);

@@ -1,8 +1,8 @@
 // Everything on the GPU: buffers, pipelines, the guide dynamics, and one frame of drawing (one or two screen
 // regions, each with its own view: fur render, Gaussians or kernels). No DOM here.
-import * as S from './shaders.js?v=45';
-import * as S2 from './shaders_infra.js?v=45';
-import * as SL from './shaders_light.js?v=45';
+import * as S from './shaders.js?v=47';
+import * as S2 from './shaders_infra.js?v=47';
+import * as SL from './shaders_light.js?v=47';
 import { rebuild } from './dyn.js?v=23';
 import { looseSkin, SKIN_DEFAULT } from './skin.js?v=23';
 import { buildFree } from './free.js?v=23';
@@ -338,7 +338,7 @@ export class FurRenderer {
     const E = L.envs[L.env], round = L.turn / (2 * Math.PI);
     f.set([...d, half], 16); f.set([L.gloss, E.soft, centre[2], 0.0108], 20); f.set([...E.key, E.share], 24);
     f.set([Math.cos(L.turn), Math.sin(L.turn), round - Math.floor(round), E.grain], 28);
-    E.sh.forEach((c, i) => f.set(c, 32 + 4 * i));
+    E.sh.forEach((c, i) => f.set(c, 32 + 4 * i)); f[35] = E.blade || 0;
     this.device.queue.writeBuffer(L.u, 0, L.buf);
   }
   encodeLight(enc, timing) {

@@ -167,7 +167,12 @@ export const LOOKS = [
 ];
 // the environment maps (light/env_ID.png, thumb_ID.jpg; made by tools/envs.py)
 export const ENVS = [
-  { id: 'meadow', zh: '草地日出', en: 'Meadow' },
+  { id: 'lawn', zh: '草地', en: 'Meadow' },
+  { id: 'green', zh: '大草坪', en: 'Lawn' },
+  { id: 'hill', zh: '青草坡', en: 'Green hill' },
+  { id: 'plain', zh: '草原', en: 'Grassland' },
+  { id: 'alps', zh: '山脚草地', en: 'Mountains' },
+  { id: 'meadow', zh: '日出', en: 'Sunrise' },
   { id: 'park', zh: '公园', en: 'Park' },
   { id: 'seaside', zh: '海边日落', en: 'Seaside' },
   { id: 'city', zh: '城市', en: 'City' },

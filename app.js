@@ -1,8 +1,8 @@
 // Page logic: loading, interface, camera, interaction tools, frame loop. GPU work is in renderer.js, names and defaults
 // in config.js.
-import { FurRenderer } from './renderer.js?v=45';
+import { FurRenderer } from './renderer.js?v=47';
 import { Orbit, sub, norm, add, scl } from './camera.js?v=23';
-import * as C from './config.js?v=44';
+import * as C from './config.js?v=45';
 import { SKIN_DEFAULT } from './skin.js?v=23';
 
 const $ = (id) => document.getElementById(id);
