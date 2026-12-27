@@ -1,8 +1,8 @@
 // Everything on the GPU: buffers, pipelines, the guide dynamics, and one frame of drawing (one or two screen
 // regions, each with its own view: fur render, Gaussians or kernels). No DOM here.
-import * as S from './shaders.js?v=23';
-import * as S2 from './shaders_infra.js?v=24';
-import * as SL from './shaders_light.js?v=34';
+import * as S from './shaders.js?v=45';
+import * as S2 from './shaders_infra.js?v=45';
+import * as SL from './shaders_light.js?v=45';
 import { rebuild } from './dyn.js?v=23';
 import { looseSkin, SKIN_DEFAULT } from './skin.js?v=23';
 import { buildFree } from './free.js?v=23';
@@ -376,6 +376,7 @@ export class FurRenderer {
       f[b + 8] = p.gravity_gain; f[b + 9] = man.guides.gravity[0]; f[b + 10] = man.guides.gravity[1]; f[b + 11] = man.guides.gravity[2];
       f[b + 12] = d.coh; f[b + 13] = p.velocity_correction; f[b + 14] = d.cone_c; f[b + 15] = d.cone_s;
       u[b + 16] = p.cohesion > 0 ? 1 : 0; u[b + 17] = d.flags.collide ? 1 : 0; u[b + 18] = d.flags.floor ? 1 : 0; f[b + 19] = p.margin;
+      f[b + 20] = 0.8 * (p.wind || 0); f[b + 21] = 0.6 * (p.wind || 0); f[b + 22] = init ? 0 : e * d.h; f[b + 23] = this.groundZ + 0.003;
     }
     this.device.queue.writeBuffer(c.bDyn, 0, ab);
   }
@@ -439,9 +440,10 @@ export class FurRenderer {
     const sk = this.skin || SKIN_DEFAULT;
     const skinStats = sk.on && sk.amount > 0 ? looseSkin(jm, F, Sx, rig, this.man.guides.fps, sk) : null;
     if (this.clip) { this.clip.bJoints.destroy(); this.clip.bDyn.destroy(); }
-    const bJoints = this.mk(jm);
+    const bJoints = this.empty(jm.byteLength + J * 48);                  // one spare pose at the end: the picture's (poseAt)
+    this.device.queue.writeBuffer(bJoints, 0, jm);
     const bDyn = this.empty((F * Sx + 2) * DSTRIDE, this.BU.UNIFORM);
-    const c = this.clip = { name, info, F, S: Sx, hold, bJoints, bDyn, cen: smooth(cen, 3, 5), head: smooth(head, 2, 5), skinStats };
+    const c = this.clip = { name, info, F, S: Sx, hold, jm, bJoints, bDyn, cen: smooth(cen, 3, 5), head: smooth(head, 2, 5), skinStats };
     const trackXY = smooth(core, 3, 12), trackZ = smooth(core, 3, 24);       // 0.4 s horizontally, 0.8 s vertically
     c.track = new Float32Array(F * 3);
     for (let fr = 0; fr < F; fr++) { c.track[3 * fr] = trackXY[3 * fr]; c.track[3 * fr + 1] = trackXY[3 * fr + 1]; c.track[3 * fr + 2] = trackZ[3 * fr + 2]; }
@@ -451,17 +453,17 @@ export class FurRenderer {
     c.restCore = [0, 1, 2].map((d) => 0.5 * (rig[5][d] + rig[8][d]));
     const device = this.device, bg = this.bg;
     c.bgDrive = device.createBindGroup({ layout: this.layDrive, entries: [
-      { binding: 0, resource: { buffer: bDyn, size: 80 } }, { binding: 1, resource: { buffer: bJoints } },
+      { binding: 0, resource: { buffer: bDyn, size: 96 } }, { binding: 1, resource: { buffer: bJoints } },
       { binding: 2, resource: { buffer: this.bGjoints } }, { binding: 3, resource: { buffer: this.bGstatic } },
       { binding: 4, resource: { buffer: this.bCoef } }, { binding: 5, resource: { buffer: this.bGst } },
       { binding: 6, resource: { buffer: this.bTouch } }] });
     c.bgProj = device.createBindGroup({ layout: this.layProj, entries: [
-      { binding: 0, resource: { buffer: bDyn, size: 80 } }, { binding: 1, resource: { buffer: this.bNbRow } },
+      { binding: 0, resource: { buffer: bDyn, size: 96 } }, { binding: 1, resource: { buffer: this.bNbRow } },
       { binding: 2, resource: { buffer: this.bNbIds } }, { binding: 3, resource: { buffer: this.bNbW } },
       { binding: 4, resource: { buffer: this.bGstatic } }, { binding: 5, resource: { buffer: this.bCoef } },
       { binding: 6, resource: { buffer: this.bGst } }, { binding: 7, resource: { buffer: this.bSdfT } },
       { binding: 8, resource: { buffer: this.bSdfB } }, { binding: 9, resource: { buffer: this.bSdfU } }] });
-    c.bgRot = bg(this.pRot, [[0, this.bRV], [1, bJoints], [2, this.bGjoints], [3, this.bGstatic], [4, this.bGst]]);
+    c.bgRot = bg(this.pRot, [[0, this.bRV], [3, this.bGstatic], [4, this.bGst]]);
     c.bgBody = [0, 1].map((i) => bg(this.pBody, [[0, this.bFrame[i]], [1, bJoints], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [5, this.bBodyRgb]]));
     c.bgLines = [0, 1].map((i) => bg(this.pLines, [[0, this.bFrame[i]], [1, bJoints], [2, this.bGjoints], [3, this.bGstatic], [4, this.bGst]]));
     this.makeStrandBG();
@@ -476,9 +478,40 @@ export class FurRenderer {
   seek(f) { this.goal = Math.max(0, Math.min(this.total - 1, f)); if (this.goal < this.simFrame) this.pendingReset = true; }
   // camera follow offset and shadow of a frame
   followOffset(fr) {
-    const c = this.clip, i = Math.min(fr, c.F - 1);
-    return [c.track[3 * i] - c.restCore[0], c.track[3 * i + 1] - c.restCore[1], (c.track[3 * i + 2] - c.restCore[2]) * 0.5];
+    const c = this.clip, t = this.between(c.track, 3, fr);
+    return [t[0] - c.restCore[0], t[1] - c.restCore[1], (t[2] - c.restCore[2]) * 0.5];
   }
+  // a per-frame track at a time between two frames
+  between(a, dim, fr) {
+    const x = Math.min(fr, this.clip.F - 1), i = Math.floor(x), j = Math.min(i + 1, this.clip.F - 1), w = x - i;
+    return Array.from({ length: dim }, (_, d) => (1 - w) * a[dim * i + d] + w * a[dim * j + d]);
+  }
+  // the body at the moment of the picture, which falls between two substeps: every joint moved and turned in proportion,
+  // written to the spare slot of the joints; returns the slot to draw
+  poseAt(f) {
+    const c = this.clip, J = this.rig.length, x = Math.min(f * c.S + c.S - 1, c.F * c.S - 1), i = Math.floor(x + 1e-3), w = x - i;
+    if (w < 1e-3) return i;
+    const P = this.pose ||= new Float32Array(J * 12), jm = c.jm, X = new Float64Array(9);
+    for (let j = 0; j < J; j++) {
+      const a = (i * J + j) * 12, b = a + J * 12, q = this.rig[j], o = j * 12;
+      for (let r = 0; r < 3; r++) for (let k = 0; k < 3; k++) X[3 * r + k] = (1 - w) * jm[a + 4 * r + k] + w * jm[b + 4 * r + k];
+      const at = [0, 1, 2].map((r) => X[3 * r] * q[0] + X[3 * r + 1] * q[1] + X[3 * r + 2] * q[2] + (1 - w) * jm[a + 4 * r + 3] + w * jm[b + 4 * r + 3]);
+      // the mean of two rotations is a little small: one Newton step back to a rotation (X + X^-T) / 2
+      const C = [X[4] * X[8] - X[5] * X[7], X[5] * X[6] - X[3] * X[8], X[3] * X[7] - X[4] * X[6],
+        X[2] * X[7] - X[1] * X[8], X[0] * X[8] - X[2] * X[6], X[1] * X[6] - X[0] * X[7],
+        X[1] * X[5] - X[2] * X[4], X[2] * X[3] - X[0] * X[5], X[0] * X[4] - X[1] * X[3]];
+      const det = X[0] * C[0] + X[1] * C[1] + X[2] * C[2];
+      for (let r = 0; r < 3; r++) {
+        let t = at[r];
+        for (let k = 0; k < 3; k++) { const v = 0.5 * (X[3 * r + k] + C[3 * r + k] / det); P[o + 4 * r + k] = v; t -= v * q[k]; }
+        P[o + 4 * r + 3] = t;
+      }
+    }
+    this.device.queue.writeBuffer(c.bJoints, c.F * c.S * J * 48, P);
+    return c.F * c.S;
+  }
+  // frames count at 30 per second; the dynamics move in substeps of 1 / S frame; the joints' slot at frame f
+  slotAt(f) { const c = this.clip; return Math.min(Math.round(f * c.S) + c.S - 1, c.F * c.S - 1); }
 
   // ------------------------------------------------------------------------------------------- targets
   makeStrandBG() {
@@ -510,31 +543,31 @@ export class FurRenderer {
     ps.end();
   }
   encodeKernelRestart(enc, f) {
-    const c = this.clip, K = this.K, fs = Math.min(f, c.F - 1), e = c.F * c.S + 1;
-    this.device.queue.writeBuffer(c.bDyn, e * DSTRIDE + 12, new Uint32Array([fs * c.S + c.S - 1]));
+    const c = this.clip, K = this.K, e = c.F * c.S + 1;
+    this.device.queue.writeBuffer(c.bDyn, e * DSTRIDE + 12, new Uint32Array([this.slotAt(f)]));
     enc.clearBuffer(this.bGst, 0, S.GSTATE.tip * K * 4);
     const ps = enc.beginComputePass();
     ps.setPipeline(this.pRest); ps.setBindGroup(0, c.bgProj, [0]); ps.dispatchWorkgroups(Math.ceil(K / 64));
     ps.setPipeline(this.pDrive); ps.setBindGroup(0, c.bgDrive, [e * DSTRIDE]); ps.dispatchWorkgroups(Math.ceil(K / 64));
     ps.end();
   }
-  encodeStep(enc, f) {
-    const c = this.clip, K = this.K, fs = Math.min(f, c.F - 1);
+  // the n substeps that end at frame f
+  encodeStep(enc, f, n = this.clip.S) {
+    const c = this.clip, K = this.K;
     const ps = enc.beginComputePass();
-    for (let s = 0; s < c.S; s++) {
-      const off = (fs * c.S + s) * DSTRIDE;
+    for (let s = n - 1; s >= 0; s--) {
+      const off = this.slotAt(f - s / c.S) * DSTRIDE;
       ps.setPipeline(this.pDrive); ps.setBindGroup(0, c.bgDrive, [off]); ps.dispatchWorkgroups(Math.ceil(K / 64));
       ps.setPipeline(this.pProj); ps.setBindGroup(0, c.bgProj, [off]); ps.dispatchWorkgroups(Math.ceil(K / 64));
     }
     ps.end();
   }
-  // one frame of dynamics with the body held still in the pose of frame f (every substep uses the frame's last slot):
+  // n substeps of dynamics with the body held still in the pose of frame f:
   // the fur keeps moving under the hand or the dryer while the motion is paused
-  encodeHold(enc, f) {
-    const c = this.clip, K = this.K, fs = Math.min(f, c.F - 1);
-    const off = (fs * c.S + c.S - 1) * DSTRIDE;
+  encodeHold(enc, f, n) {
+    const c = this.clip, K = this.K, off = this.slotAt(f) * DSTRIDE;
     const ps = enc.beginComputePass();
-    for (let s = 0; s < c.S; s++) {
+    for (let s = 0; s < n; s++) {
       ps.setPipeline(this.pDrive); ps.setBindGroup(0, c.bgDrive, [off]); ps.dispatchWorkgroups(Math.ceil(K / 64));
       ps.setPipeline(this.pProj); ps.setBindGroup(0, c.bgProj, [off]); ps.dispatchWorkgroups(Math.ceil(K / 64));
     }
@@ -550,19 +583,23 @@ export class FurRenderer {
     f[12] = t.strength || 0; f[13] = t.press || 0; f[14] = t.time || 0; f[15] = t.decay ?? 0.97;
     this.device.queue.writeBuffer(this.bTouch, 0, this.touchBuf);
   }
-  // advance the simulation toward `target` (at most `budget` frames now); returns the frame shown
+  // advance the simulation to the substep at or just after `target` (at most `budget` frames now); returns the frame shown
   advance(enc, target, dynOn, budget = 40, kernels = true) {
     if (this.goal !== null) target = this.goal;
     if (this.pendingReset) { this.encodeReset(enc); this.simFrame = 0; this.pendingReset = false; this.kernelsLive = true; }
     if (dynOn && kernels) {
+      const S = this.clip.S, sub = (f) => Math.ceil(f * S - 1e-3), at = sub(this.simFrame);
+      this.simFrame = at / S;
       if (!this.kernelsLive) { this.encodeKernelRestart(enc, this.simFrame); this.kernelsLive = true; }
-      while (this.simFrame < target && budget-- > 0) { this.simFrame++; this.encodeStep(enc, this.simFrame); }
+      const n = Math.min(sub(target) - at, budget * S);
+      if (n > 0) { this.simFrame = (at + n) / S; this.encodeStep(enc, this.simFrame, n); }
+      this.frame = Math.min(target, this.simFrame);
     } else {
       // no kernel dynamics (fur dynamics off, or Strands only): the frame moves on; kernels restart when needed again
       if (dynOn) this.simFrame = Math.min(target, this.simFrame + budget); else this.simFrame = target;
       if (dynOn) this.kernelsLive = false;
+      this.frame = this.simFrame;
     }
-    this.frame = this.simFrame;
     if (this.goal !== null && this.simFrame >= this.goal) this.goal = null;
     return this.frame;
   }
@@ -571,27 +608,28 @@ export class FurRenderer {
   render(o) {
     const device = this.device, c = this.clip, W = this.W, H = this.H, K = this.K, R = this.R, N = this.N;
     const enc = device.createCommandEncoder();
-    const before = this.pendingReset ? 0 : this.simFrame;
+    const before = this.pendingReset ? 0 : this.frame;
     // Strands only does not use the kernels: they are not simulated unless the Kernels view shows them
     const kernels = !(this.smode === 2 && this.sdReady && this.bgSDyn) || o.sides.some((s) => s.kernels);
     this.advance(enc, o.target, o.dynOn, 40, kernels);
     let held = 0;
-    if (o.dynOn && o.hold > 0 && !this.pendingReset) for (let i = 0; i < o.hold; i++) { if (kernels) this.encodeHold(enc, this.frame); held++; }
-    const nsteps = Math.max(0, this.simFrame - before) + held;             // dynamics frames run in this draw
+    if (o.dynOn && o.hold > 0 && !this.pendingReset) { if (kernels) this.encodeHold(enc, this.simFrame, o.hold); held = o.hold; }
+    const passed = Math.max(0, this.frame - before) * c.S + held;            // time since the last picture, in substeps
     if (o.camFn) o.cam = o.camFn(this.frame);       // the camera of the frame actually drawn (it was one frame behind)
     this.lastCam = o.cam; this.lastDrawnFrame = this.frame;
-    const slot = Math.min(this.frame, c.F - 1) * c.S + c.S - 1;
+    const slot = this.poseAt(this.frame);
     device.queue.writeBuffer(this.bRV, 0, new Uint32Array([K, slot, 0, 0]));
-    device.queue.writeBuffer(this.bRV, 8, new Float32Array([this.satDeg * Math.PI / 180]));
+    device.queue.writeBuffer(this.bRV, 8, new Float32Array([this.satDeg * Math.PI / 180, Math.max(0, 1 - (this.simFrame - this.frame) * c.S)]));
     if (o.dynOn && kernels) {
       const ps = enc.beginComputePass();
       ps.setPipeline(this.pRot); ps.setBindGroup(0, c.bgRot); ps.dispatchWorkgroups(Math.ceil(K / 64));
       ps.end();
     }
-    const smOn = o.dynOn && this.encodeStrandDyn(enc, nsteps, slot);   // per-strand dynamics (after the kernel rotations)
+    this.dens = o.sides.reduce((m, s) => (s.fur ? Math.max(m, s.lod) : m), 0);
+    const smOn = o.dynOn && this.encodeStrandDyn(enc, passed, slot);   // per-strand dynamics (after the kernel rotations)
     // shadow of this frame
-    const fi = Math.min(this.frame, c.F - 1);
-    const lift = c.cen[3 * fi + 2] - c.restCen[2];
+    const cen = this.between(c.cen, 3, this.frame), head = this.between(c.head, 2, this.frame);
+    const lift = cen[2] - c.restCen[2];
     const strength = 0.42 * Math.max(0.25, Math.min(1, 1 - lift / 0.5));
     const tex = this.ctx.getCurrentTexture(), view = tex.createView();
     const fy = o.fy, zc = o.dist;
@@ -606,7 +644,7 @@ export class FurRenderer {
     const tsw = (i, a) => (timed && i === 0 ? { timestampWrites: { querySet: this.ts.qs, beginningOfPassWriteIndex: a, endOfPassWriteIndex: a + 1 } } : {});
     const isLit = (sd) => v24 && !!this.lt && sd.fur && sd.colour === SL.LIT;
     const lit = o.sides.some(isLit);
-    if (lit) this.writeLight([c.cen[3 * fi], c.cen[3 * fi + 1], c.cen[3 * fi + 2]]);
+    if (lit) this.writeLight(cen);
     let mapped = false;
     o.sides.forEach((sd, i) => {
       const litSide = isLit(sd);
@@ -623,9 +661,9 @@ export class FurRenderer {
       ff[48] = this.man.config.depth_abs_tolerance; ff[49] = this.man.config.depth_rel_tolerance; ff[50] = 0; ff[51] = 0;
       ff[52] = o.bgTop[0]; ff[53] = o.bgTop[1]; ff[54] = o.bgTop[2]; ff[55] = 1;
       fu[56] = o.highlight ? 1 : 0; fu[57] = sd.fur ? 1 : 0; fu[58] = o.bodyRgb ?? 0x8c8a8e; fu[59] = smOn ? 1 : 0;
-      ff[60] = sd.x0; ff[61] = sd.x1; ff[62] = 0; ff[63] = 0;
-      ff[64] = c.cen[3 * fi]; ff[65] = c.cen[3 * fi + 1]; ff[66] = this.groundZ; ff[67] = 0.42;
-      ff[68] = strength; ff[69] = c.head[2 * fi]; ff[70] = c.head[2 * fi + 1]; ff[71] = 0;
+      ff[60] = sd.x0; ff[61] = sd.x1; ff[62] = sd.merge || 0; ff[63] = sd.wide || 1;
+      ff[64] = cen[0]; ff[65] = cen[1]; ff[66] = this.groundZ; ff[67] = 0.42;
+      ff[68] = strength; ff[69] = head[0]; ff[70] = head[1]; ff[71] = 0;
       ff.set([...o.bgTop, 1], 72); ff.set([...o.bgBot, o.vignette ?? 1], 76);      // bg_bot.w = vignette
       device.queue.writeBuffer(this.bFrame[i], 0, this.frameBuf);
       const sx = Math.max(0, Math.floor(sd.x0)), sw = Math.max(1, Math.min(W, Math.ceil(sd.x1)) - sx);
@@ -812,15 +850,16 @@ export class FurRenderer {
     f[20] = g[0]; f[21] = g[1]; f[22] = g[2]; f[23] = (this.satDeg ?? 30) * deg;
     f[24] = (p.floor_give_deg ?? 0) * deg; f[25] = p.velocity_correction ?? 1; f[26] = Math.min(0.9, 0.45 * v); f[27] = 0.6 * v;
     f[28] = G.lo[0]; f[29] = G.lo[1]; f[30] = G.lo[2]; f[31] = G.cell;
-    u[32] = G.dims[0]; u[33] = G.dims[1]; u[34] = G.dims[2]; u[35] = 0;
+    u[32] = G.dims[0]; u[33] = G.dims[1]; u[34] = G.dims[2]; u[35] = Math.min(0xffffffff, Math.ceil((this.dens ?? 1) * 0x100000000));
     this.device.queue.writeBuffer(this.bSD, 0, this.sdBuf);
   }
-  // one step of the strands for the n dynamics frames of this draw; returns whether the strands read their rotation
+  // one step of the strands over the time since the last picture (n substeps, not a whole number); returns whether the strands read their rotation
   encodeStrandDyn(enc, n, slot) {
     if (!this.smode || !this.sdReady || !this.bgSDyn) return false;
     if (this.clearStrand) { enc.clearBuffer(this.bSState); enc.clearBuffer(this.bSOut); this.soutValid = false; this.clearStrand = false; }
-    if (n <= 0 && this.soutValid) return true;
-    const dt = n > 0 ? Math.min(n / this.man.guides.fps, 0.5) : 1 / 240;
+    if (n < 1e-3 && this.soutValid && !(this.dens > this.sdDens)) return true;      // (more strands drawn than before: they need theirs)
+    this.sdDens = this.dens;
+    const dt = n >= 1e-3 ? Math.min(n / (this.man.guides.fps * this.clip.S), 0.5) : 1 / 240;
     this.writeSD(dt, slot);
     if (this.smode === 2) {
       enc.clearBuffer(this.bGrid);

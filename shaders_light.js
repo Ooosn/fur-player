@@ -9,8 +9,8 @@
 //  - All light comes from an environment map (tools/envs.py): its brightest patch is kept apart so that it casts the shadow,
 //    the rest is nine spherical-harmonic coefficients; the hairs also mirror a blurred copy of the map.
 //  - The map is the backdrop; its ground takes the shadow of the light map.
-import { BODY, FRAME_STRUCT, STRAND_STRIDE, STRANDS } from './shaders.js?v=23';
-import { STRANDS2 } from './shaders_infra.js?v=24';
+import { BODY, FRAME_STRUCT, STRAND_STRIDE, STRANDS } from './shaders.js?v=45';
+import { STRANDS2 } from './shaders_infra.js?v=45';
 
 export const LMAP = 1024;                // light map, texels per side
 export const LIT = 9;                    // colour mode of the texture and the light
@@ -178,7 +178,7 @@ export const CAST = c + /* wgsl */`
     if (q.z > textureLoad(bodyz, cell, 0).x + 0.004) { continue; }              // behind the body
     let d = b - a;
     let seen = length(d - dot(d, L.dir.xyz) * L.dir.xyz) + 2.0 * lw.y;          // its length across the light
-    let w = u32(clamp(op * seen * 2.5 * lw.y * ${SHARE}.0 / (texel * texel), 0.0, 8.0) * 128.0);
+    let w = u32(clamp(op * seen * 2.5 * lw.y * max(F.region.w, 1.0) * ${SHARE}.0 / (texel * texel), 0.0, 8.0) * 128.0);
     let at = 2u * u32(cell.y * ${LMAP} + cell.x);
     atomicAdd(&grid[at], w);
     atomicAdd(&grid[at + 1u], u32(clamp(q.z / (4.0 * L.dir.w) + 0.5, 0.0, 1.0) * 1023.0 * f32(w) + 0.5) );
@@ -353,7 +353,7 @@ fn fs(@builtin(position) at: vec4<f32>) -> FOut {
       g += noise(p.xy / size + 17.3 * f32(i)) * clamp(size / (3.0 * wide) - 0.5, 0.0, 1.0);
       size *= 0.36;
     }
-    c *= 1.0 + L.turn.w * g * smoothstep(0.015, 0.09, -d.z);
+    c *= exp(L.turn.w * g * smoothstep(0.015, 0.09, -d.z));
     let q = (L.view * vec4<f32>(p, 1.0)).xyz;
     let edge = min(min(q.x, 1.0 - q.x), min(q.y, 1.0 - q.y));
     var a = 0.0;

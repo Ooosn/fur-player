@@ -1,13 +1,15 @@
 // Page logic: loading, interface, camera, interaction tools, frame loop. GPU work is in renderer.js, names and defaults
 // in config.js.
-import { FurRenderer } from './renderer.js?v=34';
+import { FurRenderer } from './renderer.js?v=45';
 import { Orbit, sub, norm, add, scl } from './camera.js?v=23';
-import * as C from './config.js?v=36';
+import * as C from './config.js?v=44';
 import { SKIN_DEFAULT } from './skin.js?v=23';
 
 const $ = (id) => document.getElementById(id);
 const qs = new URLSearchParams(location.search);
-const QUALITY = [{ res: 1, dens: 1 }, { res: 0.85, dens: 1 }, { res: 0.7, dens: 1 }, { res: 0.7, dens: 0.6 }, { res: 0.55, dens: 0.4 }];
+// the time goes with the number of Gaussians, hardly with the resolution. merge: neighbours along a hair become one up to
+// this many px (at 1000 px height); dens: share of the hairs drawn, each 1 / dens as wide. 0 = everything; auto starts at 1
+const QUALITY = [{ res: 1, dens: 1 }, { res: 1, dens: 1, merge: 4 }, { res: 1, dens: 1, merge: 7 }, { res: 1, dens: 0.5, merge: 7 }, { res: 0.8, dens: 0.3, merge: 8 }];
 
 const st = {
   lang: qs.get('lang') || C.DEFAULT_LANG,
@@ -15,7 +17,7 @@ const st = {
   playing: qs.get('play') !== '0', slow: false, dyn: true,
   gsize: C.GAUSS.size, gdens: C.GAUSS.density, gcolour: C.GAUSS.colour, gstyle: C.GAUSS.style,
   selected: 0xffffffff, solo: false, pickInfo: null, selInfo: null,
-  body: qs.get('body') || C.DEFAULT_BODY, bodyHex: C.BODY_SWATCHES[0].hex, shOn: true, follow: true, quality: qs.get('quality') || 'auto', level: 0, stats: true,
+  body: qs.get('body') || C.DEFAULT_BODY, bodyHex: C.BODY_SWATCHES[0].hex, shOn: true, follow: true, quality: qs.get('quality') || 'auto', level: 1, stats: true,
   preset: C.DEFAULT_PRESET, params: null, flags: { collide: true, floor: true },
   skin: { ...SKIN_DEFAULT, on: qs.get('skin') !== '0' },
   // interaction tools (left rail): the active tool, whether its settings are open, the slider values of each tool
@@ -197,7 +199,7 @@ function buildPresets() {
   for (const p of C.PRESETS) {
     const b = document.createElement('button'); b.textContent = p[st.lang];
     if (p.id === st.preset) b.className = 'on';
-    b.onclick = () => { st.preset = p.id; st.params = { ...man.guides.params, ...man.presets.presets[p.id] }; applyParams(true); buildPresets(); buildSliders(); };
+    b.onclick = () => { st.preset = p.id; st.params = { wind: C.WIND, ...man.guides.params, ...man.presets.presets[p.id] }; applyParams(true); buildPresets(); buildSliders(); };
     host.appendChild(b);
   }
 }
@@ -468,7 +470,7 @@ async function main() {
   catch (e) { $('lmsg').textContent = e.code === 'tooBig' ? T().tooBig(e.need, e.have) : String(e.message || e); return; }
   rnd.onLost = () => { $('loading').style.display = 'flex'; $('lmsg').textContent = T().deviceLost; };
   rnd.initLight(light);
-  st.params = { ...man.guides.params, ...man.presets.presets[st.preset] };
+  st.params = { wind: C.WIND, ...man.guides.params, ...man.presets.presets[st.preset] };
   rnd.setDynParams(st.params, st.flags);
   rnd.skin = { ...st.skin };
   orbit = new Orbit();
@@ -624,7 +626,7 @@ function wire() {
   $('repair').onchange = () => { rnd.applyRepair($('repair').checked); dirty = true; };
   $('envturn').oninput = () => { st.turn = +$('envturn').value; $('envturn_v').textContent = `${st.turn}°`; dirty = true; };
   $('follow').onchange = () => { st.follow = $('follow').checked; dirty = true; };
-  $('quality').onchange = () => { st.quality = $('quality').value; st.level = 0; dirty = true; };
+  $('quality').onchange = () => { st.quality = $('quality').value; st.level = best = 1; slow = quick = 0; dirty = true; };
   window.addEventListener('resize', () => { dirty = true; if (st.toolPanel) buildTools(); });
   $('tpclose').onclick = () => { st.toolPanel = false; buildTools(); };
   window.addEventListener('keydown', (e) => {
@@ -646,9 +648,14 @@ function wire() {
 }
 
 // ------------------------------------------------------------------------------------------------ frame loop
-let last = performance.now(), lastDraw = 0, fpsN = 0, fpsT = 0, slowSince = 0, fastSince = 0;
+let last = performance.now(), lastDraw = 0, fpsN = 0, fpsT = 0, slow = 0, quick = 0, best = 1, born = 0, behind = 0, idle = true;
+// the screen's own rhythm: every refresh is used up to about 110 Hz, every second one at 120 or 144 Hz (never a fixed
+// limit in ms: 60/s on a 90 Hz screen came out as every second refresh, 45/s)
+let tick = 1000 / 60, every = 1, seen = 0; const ticks = [];
 function loop(now) {
   requestAnimationFrame(loop);
+  ticks.push(now - seen); seen = now;
+  if (ticks.length === 40) { tick = ticks.sort((a, b) => a - b)[10]; every = Math.max(1, Math.ceil(1000 / tick / 112)); ticks.length = 0; }
   if (document.hidden) return;
   frame(now);
 }
@@ -659,11 +666,19 @@ function frame(now, force = false) {
   // the fur keeps moving while it is touched and for a few seconds after (the motion may be paused)
   const live = st.tool === 'stroke' && st.dyn && (tch.pressing || now - tch.lastAct < C.TOOL_GAIN.settle * 1000);
   const changed = dirty || spinning || pickReq || rnd.goal !== null || rnd.pendingReset || live;
-  if (!force && (!(st.playing || changed) || now - lastDraw < 1000 / 61)) return;
-  const dt = Math.min(0.1, (now - last) / 1000); last = now; fpsT += dt;
-  // playing with nothing else changing: draw only when the clip reaches its next frame (a 30 fps clip on a 60 Hz
-  // screen used to be drawn twice per frame)
-  if (!force && !changed && acc + dt * (st.slow ? 0.25 : 1) * 30 < 1) { acc += dt * (st.slow ? 0.25 : 1) * 30; return; }
+  if (!force && !(st.playing || changed)) { idle = true; return; }
+  if (!force && now - lastDraw < (every - 0.5) * tick) return;
+  if (idle) { last = now - tick; idle = false; behind = 0; }            // nothing moved until now: start with one refresh
+  const real = Math.min(0.1, (now - last) / 1000); last = now; fpsT += real;
+  // the screen's own steps instead of the timer's (it jitters by a few ms, which showed as uneven steps); the small
+  // difference is made up over the next pictures
+  let dt = real;
+  if (real < 0.09) { dt = Math.max(1, Math.round(real * 1000 / tick)) * tick / 1000; behind += real; dt += 0.1 * (behind - dt); behind -= dt; }
+  acc += dt;
+  // every picture shows the motion at its own moment, so it is even at any refresh rate. A graphics card that cannot keep
+  // up with the screen gets 30 pictures per second at an even pace
+  if (rnd.gpuMs > 1.6 * every * tick) st.whole = true; else if (rnd.gpuMs > 0 && rnd.gpuMs < 1.2 * every * tick) st.whole = false;
+  if (!force && !changed && st.whole && acc < 0.031) return;
   lastDraw = now; dirty = false;
   fpsN++;
   if (fpsT > 0.5) {
@@ -675,11 +690,10 @@ function frame(now, force = false) {
   }
   const lvl = sizeCanvas();
   const W = rnd.W, H = rnd.H;
+  const S = rnd.clip ? rnd.clip.S : 4, rate = (st.slow ? 0.25 : 1) * man.guides.fps;      // clip frames per second
   let target = rnd.frame;
   if (st.playing) {
-    acc += dt * (st.slow ? 0.25 : 1) * 30;
-    const n = Math.floor(acc); acc -= n;
-    target = rnd.frame + Math.min(n, 4);
+    target = rnd.frame + Math.min(4, acc * rate);
     if (target >= rnd.total) {                    // end of the clip: again from the start; Free draws a new chain
       if (C.MOTIONS.find((x) => x.id === st.motion)?.free) loadMotion(C.MOTIONS[0]); else rnd.reset();
       target = 0;
@@ -687,7 +701,7 @@ function frame(now, force = false) {
   }
   const camFn = (f) => orbit.pose(st.follow ? rnd.followOffset(f) : [0, 0, 0]);
   const colourOf = (mesh) => (mesh ? C.VIEWS.fur.colour : C.VIEWS.other.colour), mesh = st.look === 'mesh' && !!rnd.lt;
-  const fur = { ...C.VIEWS.fur, colour: colourOf(mesh), body: st.body === 'fur' ? 1 : st.body === 'plain' ? 3 : 0, size: 1, lod: lvl.dens };
+  const fur = { ...C.VIEWS.fur, colour: colourOf(mesh), body: st.body === 'fur' ? 1 : st.body === 'plain' ? 3 : 0, size: 1, lod: lvl.dens, merge: st.merge ?? (lvl.merge || 0) * H / 1000, wide: 1 / lvl.dens };
   const other = (id) => (id === 'gauss' ? { ...C.VIEWS.gauss, colour: st.gcolour, style: st.gstyle, size: st.gsize, lod: st.gdens }
     : id === 'kernels' ? { ...C.VIEWS.kernels, size: 1, lod: 1 } : id === 'other' ? { ...fur, colour: colourOf(!mesh) } : fur);
   const sides = st.compare ? [{ ...fur, x0: 0, x1: st.split * W }, { ...other(st.view), x0: st.split * W, x1: W }]
@@ -696,9 +710,10 @@ function frame(now, force = false) {
   // tools: dynamics frames with the body held still (paused), the touch of this frame, the body depth under the pointer
   let hold = 0;
   if (live) {
-    tch.time += dt;
-    if (!st.playing) { tch.holdAcc += dt * (st.slow ? 0.25 : 1) * man.guides.fps; hold = Math.min(4, Math.floor(tch.holdAcc)); tch.holdAcc -= hold; }
+    tch.time += acc;
+    if (!st.playing) { tch.holdAcc += acc * rate * S; hold = Math.min(4 * S, Math.floor(tch.holdAcc)); tch.holdAcc -= hold; }
   } else tch.holdAcc = 0;
+  acc = 0;
   rnd.setTouch(touchUniform(1 / (man.guides.fps * man.guides.substeps)));
   if (rnd.lt) {
     const e = rnd.lt.envs[st.env];                  // the map stands so that its brightest patch comes from e.side at first
@@ -710,10 +725,15 @@ function frame(now, force = false) {
     bodyRgb: hexToRgba8(st.bodyHex) });
   const u = rnd.frame / Math.max(1, rnd.total - 1);
   $('pfill').style.width = `calc((100% - 16px) * ${u})`; $('phead').style.left = `calc(8px + (100% - 16px) * ${u})`;     // track inset 8 px (style.css)
-  // automatic quality: step down when frames take long, back up when there is room
-  if (st.quality === 'auto' && st.playing) {
-    if (rnd.gpuMs > 30) { if (!slowSince) slowSince = now; if (now - slowSince > 3000 && st.level < QUALITY.length - 1) { st.level++; slowSince = 0; } }
-    else slowSince = 0;
+  // automatic quality: a step down after a dozen slow frames, a step up after a hundred quick ones; a level that proved
+  // too slow is not tried again. The first 1.5 s (uploads, first use of the shaders) do not count
+  born ||= now;
+  if (st.quality === 'auto' && !force && now - born > 1500 && rnd.gpuMs > 0) {
+    const g = rnd.gpuMs;
+    slow = g > 20 ? slow + 1 : 0; quick = g < 12 ? quick + 1 : 0;
+    if (slow > (g > 60 ? 5 : 12) && st.level < QUALITY.length - 1) {
+      best = st.level + 1; st.level += g > 60 && st.level < 3 ? 2 : 1; slow = quick = 0; rnd.gpuMs = 0;
+    } else if (quick > 100 && st.level > best) { st.level--; slow = quick = 0; rnd.gpuMs = 0; }
   }
 }
 
@@ -727,8 +747,7 @@ async function bench(n = 60, infra, play = false) {
   const playing = st.playing; st.playing = play;
   for (let k = 0; rows.length < n && k < 4 * n + 20; k++) {      // frames drawn directly (no rAF: hidden pages)
     const seq = rnd.ts.seq || 0;
-    dirty = true; if (play) acc = 1;
-    const t0 = performance.now();
+    dirty = true; const t0 = performance.now(); last = t0; if (play) acc = 1 / 30;
     frame(t0, true);
     await rnd.device.queue.onSubmittedWorkDone();
     const wall = performance.now() - t0;

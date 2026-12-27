@@ -11,7 +11,7 @@
 //    offset in standard deviations along the axes (exact under linear interpolation), so sigma is one dot product.
 //  - Whole strands that cannot reach the screen are dropped before their bend, colour and Gaussian work (a
 //    conservative bound: reach of the strand + 3 sigma of its widest Gaussian, with the projection's off-axis gain).
-import { STRANDS, PICK, FRAME_STRUCT, SENTINEL } from './shaders.js?v=23';
+import { STRANDS, PICK, FRAME_STRUCT, SENTINEL } from './shaders.js?v=45';
 
 export const RECG_WORDS = 4;                                   // u32 per Gaussian in the 2D record buffer
 export const RECC_WORDS = 3;                                   // u32 per Gaussian in the colour buffer
@@ -37,7 +37,7 @@ s = must(s, `  let P = sk.base;
   if (!isSel) {
     let ext = vec3<f32>(bitcast<f32>(sdata[sb + 29u]), bitcast<f32>(sdata[sb + 30u]), bitcast<f32>(sdata[sb + 31u]));
     let hx = 0.65 * F.vp.x / F.intr.x; let hy = 0.65 * F.vp.y / F.intr.y;
-    let rho = ext.x + 3.0 * sqrt(1.0 + hx * hx + hy * hy) * F.splat_scale * max(0.5 * F.overlap * max(ext.y, F.length_floor), ext.z);
+    let rho = ext.x + 3.0 * sqrt(1.0 + hx * hx + hy * hy) * F.splat_scale * max(0.5 * F.overlap * max(ext.y * select(1.0, MERGE, F.region.z > 0.0), F.length_floor), ext.z * max(F.region.w, 1.0));
     let tc = (F.view * vec4<f32>(P, 1.0)).xyz;
     if (tc.z + rho < F.sortz.z) { cull(g0, g0 + cnt); return; }
     if (tc.z - rho > F.sortz.z) {
@@ -76,6 +76,48 @@ s = must(s, `    let rb = 8u * g;
     let zr = (F.sortz.y - t.z) / (F.sortz.y - F.sortz.x);
     let bin = u32(clamp(zr, 0.0, 0.99999994) * f32(NB));
     recc[k0 + g] = bin;`);
+// Far away a hair has more Gaussians than pixels along it. Neighbours on the same hair are drawn as one that spans them
+// (their chords added, width, colour and opacity averaged), as long as it stays under region.z px on the screen; a hair
+// keeps at least 3 pieces for its curve. region.z = 0: every Gaussian. region.w: width factor when hairs are left out.
+s = must(s, 'fn key0() -> u32', 'const MERGE = 6.0;\nfn key0() -> u32');
+s = must(s, `  for (var i = 0u; i < cnt; i++) {
+    let g = g0 + i;
+    let w0 = gauss[3u * g]; let w1 = gauss[3u * g + 1u]; let w2 = gauss[3u * g + 2u];
+    let lw = unpack2x16float(w1);
+    var ch = oct_dec(w0) * lw.x;
+    if (ang > 0.0) {
+      let u = (f32(i) + 0.5) / f32(cnt);
+      let bf = 1.5 * (1.0 - (1.0 - u) * (1.0 - u));
+      ch = rodrigues(kax, ang * bf, ch);
+    }
+`, `  var each = 1u;
+  if (F.region.z > 0.0 && !isSel) {
+    let one = F.intr.x * bitcast<f32>(sdata[sb + 29u]) / (f32(cnt) * max((V * vec4<f32>(P, 1.0)).z, F.sortz.z));
+    each = u32(clamp(F.region.z / max(one, 1e-3), 1.0, min(MERGE, max(f32(cnt) / 3.0, 1.0))));
+  }
+  for (var i = 0u; i < cnt; i += each) {
+    let g = g0 + i;
+    let many = min(each, cnt - i);
+    var ch = vec3<f32>(0.0); var wide = 0.0; var c4 = vec4<f32>(0.0);
+    for (var h = 0u; h < many; h++) {
+      let gh = g + h;
+      if (h > 0u) { recc[k0 + gh] = ${SENTINEL}u; }
+      let lwh = unpack2x16float(gauss[3u * gh + 1u]);
+      var one = oct_dec(gauss[3u * gh]) * lwh.x;
+      if (ang > 0.0) {
+        let u = (f32(i + h) + 0.5) / f32(cnt);
+        one = rodrigues(kax, ang * 1.5 * (1.0 - (1.0 - u) * (1.0 - u)), one);
+      }
+      ch += one; wide += lwh.y; c4 += unpack4x8unorm(gauss[3u * gh + 2u]);
+    }
+    c4 /= f32(many); wide *= max(F.region.w, 1.0) / f32(many);
+`);
+s = must(s, 'let wd = lw.y * F.splat_scale;', 'let wd = wide * F.splat_scale;');
+s = must(s, `    var op = f32(w2 >> 24u) / 255.0;
+    let base = vec3<f32>(f32(w2 & 255u), f32((w2 >> 8u) & 255u), f32((w2 >> 16u) & 255u)) / 255.0;
+`, `    var op = c4.w;
+    let base = c4.xyz;
+`);
 export const STRANDS2 = s;
 
 export const SPLAT2 = FRAME_STRUCT + /* wgsl */`

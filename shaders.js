@@ -7,7 +7,7 @@ export const NBINS = 1 << NB_BITS;
 export const SENTINEL = 0xffffffff;
 export const STRAND_STRIDE = 32;           // u32 per strand in strandData
 export const GSTATE = {                    // f32 offsets (in units of K) of the guide state sections
-  e: 0, ed: 3, xstar: 6, vstar: 9, Rk: 12, ei: 21, bn: 27, aux: 33, tip: 37, allowed: 40, phiw: 41, total: 44,
+  e: 0, ed: 3, xstar: 6, vstar: 9, Rk: 12, ei: 21, bn: 27, aux: 33, tip: 37, allowed: 40, phiw: 41, tip0: 44, total: 47,
 };
 
 const COMMON = /* wgsl */`
@@ -88,7 +88,9 @@ struct Dyn {
   gravity_gain: f32, gx: f32, gy: f32, gz: f32,
   coh: f32, vc: f32, cone_c: f32, cone_s: f32,
   cohesion_on: u32, collide: u32, floor_on: u32, margin: f32,
+  wx: f32, wy: f32, time: f32, ground: f32,      // wind (m/s, world), time (s) for its gusts, height of the ground (m)
 };
+const AIR: f32 = 0.2;                            // acceleration of the fur per (m/s)^2 of air passing it, 1/m
 `;
 const SDF = /* wgsl */`
 struct SdfInfo { nx: i32, ny: i32, nz: i32, bx: i32, by: i32, bz: i32, step: f32, band: f32,
@@ -199,6 +201,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let o2 = o * o;
   let g = vec3<f32>(D.gx, D.gy, D.gz);
   var ep = (D.gravity_gain * (g - rmul(R, g))) / o2;
+  // air: the wind and the dog's own speed push the fur along the skin. Gusts travel through the coat (three slow waves in
+  // different directions); on the lee side the body shelters the fur and the air lifts it a little
+  {
+    let nw = rmul(R, gs3(k, 12u));
+    let w = vec3<f32>(D.wx, D.wy, 0.0) - vs;
+    let sp = length(w);
+    if (sp > 1e-3) {
+      let q = xs;
+      let s1 = sin(dot(q, vec3<f32>(7.1, 3.3, 5.2)) - 3.1 * D.time);
+      let s2 = sin(dot(q, vec3<f32>(-4.3, 9.7, 6.1)) - 4.7 * D.time + 1.3);
+      let s3 = sin(dot(q, vec3<f32>(13.9, -6.1, 8.8)) - 7.3 * D.time + 4.1);
+      let dn = dot(w, nw);
+      let lee = max(dn, 0.0) / sp;
+      let t = w - dn * nw;
+      let along = max(1.0 + 0.45 * s1 + 0.3 * s2 + 0.25 * s3, 0.0) * mix(1.0, 0.45, lee);
+      let a = AIR * sp * (along * t + (0.3 * s2 - 0.25 * s1 + 0.2 * s3) * cross(nw, t) + 0.3 * lee * sp * nw);
+      var off = a / o2;
+      let lo = length(off);
+      let cap = 0.45 * gs1(k, 24u);
+      if (lo > 1e-9) { off *= cap * tanh(lo / cap) / lo; }
+      ep += off;
+    }
+  }
   // interaction: shift the equilibrium by a / omega^2, saturated below the guide's length
   let ab0 = ${GSTATE.aux}u * D.K + 4u * k;
   var tw = gst[ab0 + 3u] * T.s.w;
@@ -264,7 +289,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   } else {
     for (var c = 0u; c < 6u; c++) { v[c] = gst[${GSTATE.ei}u * D.K + 6u * k + c]; }
   }
-  let e = vec3<f32>(v[0], v[1], v[2]);
+  let e0 = vec3<f32>(v[0], v[1], v[2]);
+  var e = e0;
+  // the ground: the tip stays above it, and fur between body and ground may lie flat against the skin
+  let tz = gst[${GSTATE.xstar}u * D.K + 3u * k + 2u];
+  var pressed = 0.0;
+  if (D.collide == 1u) {
+    e.z = max(e.z, D.ground - tz);
+    pressed = clamp((D.ground - tz) * 100.0, 0.0, 1.0);
+  }
   var d = vec3<f32>(v[3], v[4], v[5]);
   let isact = max(max(abs(e.x), abs(e.y)), abs(e.z)) > 0.0;
   let rb = ${GSTATE.Rk}u * D.K + 9u * k;
@@ -290,7 +323,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!(length(t) > 1e-6)) { t = gs3(k, 18u); }
     // under a hand or in the air jet the fur may lie flatter than at rest (touch weight aux[3], decays after)
     let tw = gst[${GSTATE.aux}u * D.K + 4u * k + 3u];
-    let ca = mix(gcoef[k * 10u + 7u], min(gcoef[k * 10u + 7u], 0.06), tw);
+    let ca = mix(gcoef[k * 10u + 7u], min(gcoef[k * 10u + 7u], 0.06), max(tw, pressed));
     let sa = sqrt(max(1.0 - ca * ca, 0.0));
     if (el < ca) { c = ca * nr + sa * (t / max(length(t), 1e-12)); }
   }
@@ -307,12 +340,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   y = p0 + c * gs1(k, 24u);
   var n = e;
   if (isact) { n = rmul(R, y - p1); }
-  d = d + D.vc * (n - e) * D.inv_h;
+  d = d + D.vc * (n - e0) * D.inv_h;
   let se = gcoef[k * 10u + 5u];
   let ab = ${GSTATE.aux}u * D.K + 4u * k;
   let awake = length(n) > se || length(d) > gcoef[k * 10u + 6u] || gst[ab] > se || gst[ab + 1u] > 0.0;
   put3(${GSTATE.e}u, k, select(vec3<f32>(0.0), n, awake));
   put3(${GSTATE.ed}u, k, select(vec3<f32>(0.0), d, awake));
+  put3(${GSTATE.tip0}u, k, st3(${GSTATE.tip}u, k));                 // the tip one substep earlier (ROTVEC)
   put3(${GSTATE.tip}u, k, select(p1, y, isact && awake));
 }
 `;
@@ -330,30 +364,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let k = gid.x;
   if (k >= D.K) { return; }
   gst[${GSTATE.allowed}u * D.K + k] = min(sdf_dist(gs3(k, 6u)), D.margin);
-  put3(${GSTATE.tip}u, k, gs3(k, 6u));
+  put3(${GSTATE.tip}u, k, gs3(k, 6u)); put3(${GSTATE.tip0}u, k, gs3(k, 6u));
 }
 `;
 
 // guide rotation vectors for the strands (baked_fused.guide_rotvecs), from the render joints
 export const ROTVEC = COMMON + DYN_STRUCT + /* wgsl */`
-struct RV { K: u32, slot: u32, sat: f32, pad: f32 };
+struct RV { K: u32, slot: u32, sat: f32, part: f32 };      // part: where the picture is between the last two substeps (0-1)
 @group(0) @binding(0) var<uniform> P: RV;
-@group(0) @binding(1) var<storage, read> joints: array<f32>;
-@group(0) @binding(2) var<storage, read> gjoints: array<u32>;
 @group(0) @binding(3) var<storage, read> gstatic: array<f32>;
 @group(0) @binding(4) var<storage, read_write> gst: array<f32>;
-` + JOINTS + /* wgsl */`
 fn gs3(k: u32, o: u32) -> vec3<f32> { let b = k * 28u + o; return vec3<f32>(gstatic[b], gstatic[b + 1u], gstatic[b + 2u]); }
+// the turn of every kernel, as a rotation vector in the rest frame (the strands blend these before they are posed)
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let k = gid.x;
   if (k >= P.K) { return; }
-  let g6 = k * 6u;
-  let sk = skin8(P.slot, gjoints[g6], gjoints[g6 + 1u], gjoints[g6 + 2u], gjoints[g6 + 3u], gjoints[g6 + 4u], gjoints[g6 + 5u], gs3(k, 0u));
-  let R = polar3(sk.M);
   let a0 = gs3(k, 21u);
   let tb = ${GSTATE.tip}u * P.K + 3u * k;
-  let b0 = vec3<f32>(gst[tb], gst[tb + 1u], gst[tb + 2u]) - gs3(k, 3u);
+  let tp = ${GSTATE.tip0}u * P.K + 3u * k;
+  let t0 = vec3<f32>(gst[tp], gst[tp + 1u], gst[tp + 2u]);
+  let b0 = t0 + P.part * (vec3<f32>(gst[tb], gst[tb + 1u], gst[tb + 2u]) - t0) - gs3(k, 3u);
   let ob = ${GSTATE.phiw}u * P.K + 3u * k;
   if (all(b0 == a0)) { gst[ob] = 0.0; gst[ob + 1u] = 0.0; gst[ob + 2u] = 0.0; return; }
   let a = a0 / max(length(a0), 1e-12);
@@ -367,8 +398,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sat = P.sat * (1.0 + 0.8 * gst[${GSTATE.aux}u * P.K + 4u * k + 3u]);    // touched fur may bend further
     p *= sat * tanh(ang / sat) / max(ang, 1e-9);
   }
-  let w = rmul(R, p);
-  gst[ob] = w.x; gst[ob + 1u] = w.y; gst[ob + 2u] = w.z;
+  gst[ob] = p.x; gst[ob + 1u] = p.y; gst[ob + 2u] = p.z;
 }
 `;
 
@@ -391,7 +421,7 @@ struct SD {
   gx: f32, gy: f32, gz: f32, sat: f32,
   give: f32, vc: f32, catch_jit: f32, weight_jit: f32,
   glo: vec4<f32>,      // grid origin (rest frame) xyz, cell size
-  gdim: vec4<u32>,     // cells along x, y, z, 0
+  gdim: vec4<u32>,     // cells along x, y, z; hash limit of the strands drawn (STRANDS' density test)
 };
 const SSCALE: f32 = 10000.0;          // fixed point of the grid velocities (0.1 mm/s)
 `;
@@ -504,7 +534,42 @@ fn grid_avg(q: vec3<f32>) -> vec4<f32> {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let r = gid.x;
   if (r >= P.R) { return; }
+  if (P.mode == 1u && hash32(r ^ 0x9e3779b9u) > P.gdim.w) { return; }      // not drawn at this density
   let sb = r * ${STRAND_STRIDE}u;
+  let i5 = 5u * r;
+  var s0 = sstate[i5];
+  var s1 = sstate[i5 + 1u];
+  // mode 1: the kernels' rotation for this strand with jittered blend weights (rest frame)
+  var fg = vec3<f32>(0.0);
+  if (P.mode == 1u) {
+    var s = vec3<f32>(0.0);
+    var ws = 0.0;
+    var h = hash32(r * 16u + 977u);
+    for (var i = 0u; i < 16u; i++) {
+      var w = f32(byte(sdata[sb + 19u + i / 4u], i % 4u));
+      if (w > 0.0) {
+        w *= max(1.0 + P.weight_jit * (f32(h >> 16u) * (2.0 / 65536.0) - 1.0), 0.05);
+        let gi = (sdata[sb + 11u + i / 2u] >> (16u * (i % 2u))) & 0xffffu;
+        let o = ${GSTATE.phiw}u * P.K + 3u * gi;
+        s += w * vec3<f32>(gst[o], gst[o + 1u], gst[o + 2u]);
+        ws += w;
+      }
+      h = h * 1664525u + 1013904223u;
+    }
+    fg = s / max(ws, 1e-9);
+    // most strands: no hand near, nothing left of an earlier touch -> only the kernels' rotation, a little late
+    let gx = ${GSTATE.xstar}u * P.K + 3u * (sdata[sb + 11u] & 0xffffu);
+    let near = T.touching == 1u && distance(vec3<f32>(gst[gx], gst[gx + 1u], gst[gx + 2u]), T.p.xyz) < T.p.w + 0.14;
+    if (!near && s1.w < 1e-3 && dot(s0.xyz, s0.xyz) < 1e-10 && dot(s1.xyz, s1.xyz) < 1e-7) {
+      let tau = P.lag_max * h01(r * 8u + 6u);
+      let al = select(1.0 - exp(-P.dt / max(tau, 1e-6)), 1.0, tau < 1e-4 || s0.w == 0.0);
+      let lagged = mix(sstate[i5 + 4u].xyz, fg, al);
+      sstate[i5 + 4u] = vec4<f32>(lagged, 0.0);
+      if (s0.w == 0.0 || s1.w > 0.0) { sstate[i5] = vec4<f32>(0.0, 0.0, 0.0, 1.0); sstate[i5 + 1u] = vec4<f32>(0.0); }
+      sout[r] = vec4<f32>((1.0 + P.gain_jit * (2.0 * h01(r * 8u + 5u) - 1.0)) * lagged, 0.0);
+      return;
+    }
+  }
   let q = vec3<f32>(bitcast<f32>(sdata[sb + 2u]), bitcast<f32>(sdata[sb + 3u]), bitcast<f32>(sdata[sb + 4u]));
   let sk = skin8(P.slot, sdata[sb + 5u], sdata[sb + 6u], sdata[sb + 7u], sdata[sb + 8u], sdata[sb + 9u], sdata[sb + 10u], q);
   let M = polar3(sk.M);
@@ -525,29 +590,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n0 = vec3<f32>(gstatic[topg * 28u + 12u], gstatic[topg * 28u + 13u], gstatic[topg * 28u + 14u]);
   let nw = normalize(rmul(M, n0));              // surface normal at the strand (its first kernel's), world
   // state
-  let i5 = 5u * r;
-  var s0 = sstate[i5];
-  var s1 = sstate[i5 + 1u];
   var s2 = sstate[i5 + 2u];
   var s3 = sstate[i5 + 3u];
   var s4 = sstate[i5 + 4u];
-  // mode 1: the kernels' rotation for this strand with jittered blend weights (rest frame)
-  var fg = vec3<f32>(0.0);
-  if (P.mode == 1u) {
-    var s = vec3<f32>(0.0);
-    var ws = 0.0;
-    for (var i = 0u; i < 16u; i++) {
-      var w = f32(byte(sdata[sb + 19u + i / 4u], i % 4u));
-      if (w > 0.0) {
-        w *= max(1.0 + P.weight_jit * (2.0 * h01(r * 16u + i + 977u) - 1.0), 0.05);
-        let gi = (sdata[sb + 11u + i / 2u] >> (16u * (i % 2u))) & 0xffffu;
-        let o = ${GSTATE.phiw}u * P.K + 3u * gi;
-        s += w * vec3<f32>(gst[o], gst[o + 1u], gst[o + 2u]);
-        ws += w;
-      }
-    }
-    fg = rtmul(M, s / max(ws, 1e-9));
-  }
   if (s0.w == 0.0) {                            // first step after a reset: at rest
     s0 = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     s1 = vec4<f32>(0.0);
@@ -718,7 +763,7 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>, @builtin(num_workgroups)
   let sk = skin8(F.slot, sdata[sb + 5u], sdata[sb + 6u], sdata[sb + 7u], sdata[sb + 8u], sdata[sb + 9u], sdata[sb + 10u], q);
   let M = polar3(sk.M);
   let P = sk.base;
-  // bend: weighted guide rotation vectors (world) -> root rest frame
+  // bend: weighted guide rotation vectors (rest frame)
   var fr = vec3<f32>(0.0);
   var topg = 0u;
   if (F.bend == 1u && F.smode == 1u) {
@@ -735,7 +780,7 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>, @builtin(num_workgroups)
         wsum += w;
       }
     }
-    fr = rtmul(M, s / max(wsum, 1e-9));
+    fr = s / max(wsum, 1e-9);
   }
   topg = sdata[sb + 11u] & 0xffffu;
   let ang = length(fr);

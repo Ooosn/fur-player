@@ -54,6 +54,7 @@ export const PRESETS = [
   { id: 'lively_soft_20261119', zh: '柔软', en: 'Soft' },
 ];
 export const DEFAULT_PRESET = 'lively_soft_20261119';
+export const WIND = 2;                      // m/s, a light breeze
 
 // how strands move (v20, the author 11-25: "两个版本都做，在设置里面可以选择"): 0 = the kernels move every strand (as before);
 // 1 = kernels + each strand answers the hand by itself, and the kernels' motion is decorrelated per strand;
@@ -88,6 +89,8 @@ export const SLIDERS = [
   // the strand's bend is saturated at this angle when it is rendered
   { key: 'sat_deg', zh: '最大弯曲', en: 'Max bend', unit: '°', min: 10, max: 60, step: 1 },
   { key: 'gravity_gain', zh: '重力', en: 'Gravity', unit: '', min: 0, max: 2, step: 0.05 },
+  // wind over the ground; the air the dog itself runs through is always there
+  { key: 'wind', zh: '风', en: 'Wind', unit: ' m/s', min: 0, max: 10, step: 0.5 },
 ];
 
 // loose skin of the trunk (skin.js); applied when a clip is loaded, so these act when the slider is released
