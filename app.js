@@ -1,6 +1,6 @@
 // Page logic: loading, interface, camera, interaction tools, frame loop. GPU work is in renderer.js, names and defaults
 // in config.js.
-import { FurRenderer } from './renderer.js?v=47';
+import { FurRenderer } from './renderer.js?v=56';
 import { Orbit, sub, norm, add, scl } from './camera.js?v=23';
 import * as C from './config.js?v=45';
 import { SKIN_DEFAULT } from './skin.js?v=23';
@@ -9,7 +9,8 @@ const $ = (id) => document.getElementById(id);
 const qs = new URLSearchParams(location.search);
 // the time goes with the number of Gaussians, hardly with the resolution. merge: neighbours along a hair become one up to
 // this many px (at 1000 px height); dens: share of the hairs drawn, each 1 / dens as wide. 0 = everything; auto starts at 1
-const QUALITY = [{ res: 1, dens: 1 }, { res: 1, dens: 1, merge: 4 }, { res: 1, dens: 1, merge: 7 }, { res: 1, dens: 0.5, merge: 7 }, { res: 0.8, dens: 0.3, merge: 8 }];
+// thin: grass blades stand this much farther apart, and are wider
+const QUALITY = [{ res: 1, dens: 1 }, { res: 1, dens: 1, merge: 4 }, { res: 1, dens: 1, merge: 7, thin: 1.15 }, { res: 1, dens: 0.5, merge: 7, thin: 1.35 }, { res: 0.8, dens: 0.3, merge: 8, thin: 1.6 }];
 
 const st = {
   lang: qs.get('lang') || C.DEFAULT_LANG,
@@ -720,7 +721,7 @@ function frame(now, force = false) {
     rnd.setEnv(st.env, st.yaw0 + (e.side + st.turn) * Math.PI / 180 + 2 * Math.PI * e.u);
   }
   const depthAt = st.tool === 'stroke' && tch.hover ? canvasPx(tch.hover) : null;
-  rnd.render({ target, dynOn: st.dyn, shOn: st.shOn, camFn, fy: 1.5 * H, dist: orbit.dist, sides, pick, hold, depthAt,
+  rnd.render({ target, thin: lvl.thin, dynOn: st.dyn, shOn: st.shOn, camFn, fy: 1.5 * H, dist: orbit.dist, sides, pick, hold, depthAt,
     selected: st.selected, solo: st.solo, highlight: true, bgTop: C.BG.top, bgBot: C.BG.bottom, vignette: C.BG.vignette,
     bodyRgb: hexToRgba8(st.bodyHex) });
   const u = rnd.frame / Math.max(1, rnd.total - 1);

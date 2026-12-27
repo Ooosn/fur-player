@@ -1,11 +1,12 @@
 // Everything on the GPU: buffers, pipelines, the guide dynamics, and one frame of drawing (one or two screen
 // regions, each with its own view: fur render, Gaussians or kernels). No DOM here.
-import * as S from './shaders.js?v=47';
-import * as S2 from './shaders_infra.js?v=47';
-import * as SL from './shaders_light.js?v=47';
+import * as S from './shaders.js?v=48';
+import * as S2 from './shaders_infra.js?v=48';
+import * as SL from './shaders_light.js?v=49';
+import { Grass } from './grass.js?v=54';
 import { rebuild } from './dyn.js?v=23';
 import { looseSkin, SKIN_DEFAULT } from './skin.js?v=23';
-import { buildFree } from './free.js?v=23';
+import { buildFree } from './free.js?v=24';
 
 export const HOLD = 45;                  // rest frames after a clip, the fur settles (motion_run.py --extra-rest-frames 45)
 const DSTRIDE = 256;                     // dynamic uniform stride
@@ -298,6 +299,7 @@ export class FurRenderer {
     L.pSky = rp(SL.SKY, 'environment', [{ format }, { format: 'r32float', writeMask: 0 }], false, 'always');
     L.bgGather = this.bg(L.pGather, [[0, L.u], [1, L.grid], [2, L.z], [3, L.half]]);
     L.bgGather2 = this.bg(L.pGather2, [[0, L.half], [1, L.map]]);
+    if (this.paths.includes('v24')) this.grass = new Grass(this);
     this.makeLightBG();
   }
   // bind group of buffers, textures and samplers
@@ -316,6 +318,7 @@ export class FurRenderer {
       [8, this.texZ], [9, this.bSOut], [10, L.u], [11, L.hairs], [12, skin], [13, L.map], [16, E.gloss], [17, L.round]]));
     L.bgBody = [0, 1].map((i) => this.bind(L.pBody, [[0, this.bFrame[i]], [1, J], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [5, L.corner], [6, L.bn], [10, L.u], [12, skin],
       [13, L.map], [14, L.sampler], [15, L.eyes], [16, E.gloss], [17, L.round]]));
+    if (this.grass) this.grass.groups();
   }
   setSkin(name) { if (this.lt && this.lt.skins[name]) { this.lt.skin = name; this.makeLightBG(); } }
   // the environment map and its turn about the vertical (radians)
@@ -392,7 +395,7 @@ export class FurRenderer {
     if (fresh || !this.freeSeq) {
       const clips = spec.clips.map((c) => {
         const info = this.man.clips.find((x) => x.name === c.clip);
-        return { name: c.clip, rec: new Float32Array(this.files[`motion_${c.clip}`]), F: info.frames, S: info.substeps, w: c.w };
+        return { name: c.clip, rec: new Float32Array(this.files[`motion_${c.clip}`]), F: info.frames, S: info.substeps, w: c.w, rest: info.rest_from_frame };
       });
       this.freeSeq = buildFree(clips, this.rig, this.man.guides.fps, spec.seconds, spec.fade);
     }
@@ -668,10 +671,11 @@ export class FurRenderer {
       device.queue.writeBuffer(this.bFrame[i], 0, this.frameBuf);
       const sx = Math.max(0, Math.floor(sd.x0)), sw = Math.max(1, Math.min(W, Math.ceil(sd.x1)) - sx);
       const first = i === 0;
+      const tall = litSide && this.grass && this.infra ? this.lt.envs[this.lt.env].blade || 0 : 0;      // height of the grass (m)
       if (lit && !mapped) { this.encodeLight(enc, timed); mapped = true; }      // (reads the first side's frame: slot, bend, solo)
       // backdrop, shadow, body
       {
-        const rp = enc.beginRenderPass({ ...tsw(i, 0),
+        const rp = enc.beginRenderPass({ ...(tall && timed && i === 0 ? { timestampWrites: { querySet: this.ts.qs, beginningOfPassWriteIndex: 0 } } : tsw(i, 0)),
           colorAttachments: [{ view, clearValue: { r: 1, g: 1, b: 1, a: 1 }, loadOp: first ? 'clear' : 'load', storeOp: 'store' },
             { view: this.texZ.createView(), clearValue: { r: 1e30, g: 0, b: 0, a: 0 }, loadOp: first ? 'clear' : 'load', storeOp: 'store' }],
           depthStencilAttachment: { view: this.texDepth.createView(), depthClearValue: 1, depthLoadOp: first ? 'clear' : 'load', depthStoreOp: 'store' } });
@@ -684,6 +688,7 @@ export class FurRenderer {
         const skinned = litSide && sd.body === 1;
         rp.setPipeline(skinned ? this.lt.pBody : this.pBody); rp.setBindGroup(0, skinned ? this.lt.bgBody[i] : c.bgBody[i]); rp.draw(this.bodyF.length);
         rp.end();
+        if (tall) this.grass.encode(enc, i, view, sx, sw, tall, o.cam.pos, o.thin || 1, timed && i === 0 ? { timestampWrites: { querySet: this.ts.qs, endOfPassWriteIndex: 1 } } : {});
       }
       if (sd.fur) {
         enc.clearBuffer(this.bScratch, 0, S.NBINS * 4);
@@ -709,9 +714,10 @@ export class FurRenderer {
       }
       {
         const rp = enc.beginRenderPass({ ...tsw(i, 6), colorAttachments: [{ view, loadOp: 'load', storeOp: 'store' }],
-          depthStencilAttachment: { view: this.texDepth.createView(), depthLoadOp: 'load', depthStoreOp: 'store' } });
+          depthStencilAttachment: { view: (tall ? this.grass.front : this.texDepth).createView(), depthLoadOp: 'load', depthStoreOp: 'store' } });
         rp.setScissorRect(sx, 0, sw, H);
-        if (sd.fur) { rp.setPipeline(pSplat); rp.setBindGroup(0, bgSplat[i]); rp.drawIndirect(this.bIndirect, 0); }
+        if (sd.fur && tall) { rp.setPipeline(this.grass.pFur); rp.setBindGroup(0, this.grass.bgFur[i]); rp.drawIndirect(this.bIndirect, 0); }
+        else if (sd.fur) { rp.setPipeline(pSplat); rp.setBindGroup(0, bgSplat[i]); rp.drawIndirect(this.bIndirect, 0); }
         if (sd.kernels) { rp.setPipeline(this.pLines); rp.setBindGroup(0, c.bgLines[i]); rp.draw(2 * K); }
         rp.end();
       }

@@ -49,7 +49,8 @@ function activeRange(rec, F, S, rig, fps, still) {
 // clips: [{ name, rec (Float32Array), F, S, w }]; returns { rec, F, S, order }
 export function buildFree(clips, rig, fps, seconds, fade = 12, rand = Math.random) {
   const S = clips[0].S, target = Math.round(seconds * fps);
-  for (const c of clips) [c.a, c.b] = activeRange(c.rec, c.F, c.S, rig, fps, 0.06);
+  // all clips begin and end in the same standing pose: joined while the dog stands, so that no paw moves (rest: first still frame)
+  for (const c of clips) { [c.a, c.b] = activeRange(c.rec, c.F, c.S, rig, fps, 0.06); if (c.rest) c.b = Math.min(c.F - 1, c.rest + fade); }
   const maxLen = Math.max(...clips.map((c) => c.b - c.a + 1));
   const per = S * J * 8;
   const out = new Float32Array((target + maxLen + 1) * per);

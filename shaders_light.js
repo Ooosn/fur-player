@@ -9,8 +9,8 @@
 //  - All light comes from an environment map (tools/envs.py): its brightest patch is kept apart so that it casts the shadow,
 //    the rest is nine spherical-harmonic coefficients; the hairs also mirror a blurred copy of the map.
 //  - The map is the backdrop; its ground takes the shadow of the light map.
-import { BODY, FRAME_STRUCT, STRAND_STRIDE, STRANDS } from './shaders.js?v=47';
-import { STRANDS2 } from './shaders_infra.js?v=47';
+import { BODY, FRAME_STRUCT, STRAND_STRIDE, STRANDS } from './shaders.js?v=48';
+import { STRANDS2 } from './shaders_infra.js?v=48';
 
 export const LMAP = 1024;                // light map, texels per side
 export const LIT = 9;                    // colour mode of the texture and the light
@@ -22,7 +22,7 @@ function must(s, from, to) {
   return s.split(from).join(to);
 }
 
-const LIGHT_STRUCT = /* wgsl */`
+export const LIGHT_STRUCT = /* wgsl */`
 struct Light {
   view: mat4x4<f32>,            // world -> light map: x, y in 0..1, z metres along the light from the animal's middle
   dir: vec4<f32>,               // towards the light; w: half the side of the map (m)
@@ -62,6 +62,49 @@ fn around(w: vec3<f32>) -> vec3<f32> {
 }
 // what the screen shows of a linear colour: a soft shoulder above .45 (tools/envs.py uses the same for the picture)
 fn shown(c: vec3<f32>) -> vec3<f32> { return srgb3(select(0.45 + 0.55 * (1.0 - exp(-(c - 0.45) / 0.55)), max(c, vec3<f32>(0.0)), c < vec3<f32>(0.45))); }
+`;
+
+// the ground under the dog, shared with the grass (grass.js); needs F, L, lightmap and smooth_
+export const GROUND = /* wgsl */`
+fn dice(q: vec2<i32>) -> f32 {
+  var h = u32(q.x) * 374761393u + u32(q.y) * 668265263u; h = (h ^ (h >> 13u)) * 1274126177u;
+  return f32((h ^ (h >> 16u)) & 0xffffu) / 65535.0;
+}
+fn noise(p: vec2<f32>) -> f32 {
+  let i = vec2<i32>(floor(p)); let f = fract(p); let u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(dice(i), dice(i + vec2<i32>(1, 0)), u.x), mix(dice(i + vec2<i32>(0, 1)), dice(i + vec2<i32>(1, 1)), u.x), u.y) - 0.5;
+}
+// how far the drawn grass reaches: 1 near the camera, 0 where the photograph takes over (t: metres from the camera)
+fn near_(t: f32) -> f32 { return 1.0 - smoothstep(4.5, 11.0, t); }
+// share of the sun (x) and of the sky (y) that reaches the ground at p
+fn ground_light(p: vec3<f32>, taps: i32) -> vec2<f32> {
+  let q = (L.view * vec4<f32>(p, 1.0)).xyz;
+  let edge = min(min(q.x, 1.0 - q.x), min(q.y, 1.0 - q.y));
+  var a = 0.0;
+  if (edge > 0.0) {
+    // the edge is as wide as what casts it is far away: first the mean distance of what stands before the light
+    let per = L.look.y / (2.0 * L.dir.w);
+    var gap = 0.0; var hit = 1e-4;
+    for (var i = 0; i < 12; i++) {
+      let k = f32(i);
+      let s = textureSampleLevel(lightmap, smooth_, q.xy + sqrt((k + 0.5) / 12.0) * min(0.5 * per, 0.10) * vec2<f32>(cos(k * 2.39996), sin(k * 2.39996)), 0.0);
+      gap += max(q.z * s.x - s.y, 0.0) + max(q.z * s.z - s.w, 0.0); hit += s.x + s.z;
+    }
+    let rad = clamp(per * gap / hit, 0.004, 0.10);
+    for (var i = 0; i < taps; i++) {
+      let k = f32(i);
+      let s = textureSampleLevel(lightmap, smooth_, q.xy + sqrt((k + 0.5) / f32(taps)) * rad * vec2<f32>(cos(k * 2.39996), sin(k * 2.39996)), 0.0);
+      a += (1.0 - (1.0 - s.x) * (1.0 - s.z)) / f32(taps);
+    }
+  }
+  let fw = vec2<f32>(F.shadow2.y, F.shadow2.z);
+  let e = p.xy - F.shadow.xy;
+  // the trunk (an ellipsoid of 0.44 x 0.17 m half axes) hides part of the sky from the ground
+  let high = max(L.look.z - F.shadow.z, 0.2);
+  let b = vec3<f32>(dot(e, fw) / 0.44, dot(e, vec2<f32>(-fw.y, fw.x)) / 0.17, high / 0.17);
+  let near = vec3<f32>(b.x / max(1.0, abs(b.x)) * max(abs(b.x) - 0.55, 0.0) * 2.6, b.y, b.z);
+  return vec2<f32>(1.0 - a * smoothstep(0.0, 0.06, edge), 1.0 - 0.85 * clamp(1.9 * near.z / pow(dot(near, near), 1.5) * near.z, 0.0, 0.8));
+}
 `;
 
 // ------------------------------------------------------------------------------------------------ the strand pass, lit
@@ -330,45 +373,7 @@ fn cubic(uv: vec2<f32>) -> vec3<f32> {
   return s0.y * (s0.x * textureSampleLevel(picture, round_, a, 0.0).rgb + s1.x * textureSampleLevel(picture, round_, vec2<f32>(c.x, a.y), 0.0).rgb)
        + s1.y * (s0.x * textureSampleLevel(picture, round_, vec2<f32>(a.x, c.y), 0.0).rgb + s1.x * textureSampleLevel(picture, round_, c, 0.0).rgb);
 }
-fn dice(q: vec2<i32>) -> f32 {
-  var h = u32(q.x) * 374761393u + u32(q.y) * 668265263u; h = (h ^ (h >> 13u)) * 1274126177u;
-  return f32((h ^ (h >> 16u)) & 0xffffu) / 65535.0;
-}
-fn noise(p: vec2<f32>) -> f32 {
-  let i = vec2<i32>(floor(p)); let f = fract(p); let u = f * f * (3.0 - 2.0 * f);
-  return mix(mix(dice(i), dice(i + vec2<i32>(1, 0)), u.x), mix(dice(i + vec2<i32>(0, 1)), dice(i + vec2<i32>(1, 1)), u.x), u.y) - 0.5;
-}
-// Grass around the feet: blades stand in the cells of a grid fixed to the world, the sight ray walks through the cells from
-// the tips down to the soil. tall: height (m), cell: spacing (m), px: metres under one pixel. Returns the light on what it
-// meets (mean about 1) and, in w, how yellow the blade is. The tips are level with the ground the dog stands on.
-fn blades(p: vec2<f32>, e: vec2<f32>, slope: f32, tall: f32, cell: f32, px: f32) -> vec2<f32> {
-  var at = vec2<i32>(floor(p / cell));
-  let inv = 1.0 / max(abs(e), vec2<f32>(1e-4));
-  let go = select(vec2<i32>(-1), vec2<i32>(1), e >= vec2<f32>(0.0));
-  var next = (select(p / cell - vec2<f32>(at), vec2<f32>(at) + 1.0 - p / cell, e >= vec2<f32>(0.0))) * inv * cell;
-  var open = 1.0; var sum = 0.0; var hue = 0.0;
-  for (var i = 0; i < 26; i++) {
-    let h = vec4<f32>(dice(at), dice(at + vec2<i32>(311, 97)), dice(at + vec2<i32>(-173, 541)), dice(at + vec2<i32>(733, -89)));
-    let c = (vec2<f32>(at) + 0.25 + 0.5 * h.xy) * cell - p;
-    let along = max(dot(c, e), 0.0);
-    let depth = along * slope;                                         // below the tips, where the ray passes this blade
-    let tip = tall * 0.5 * h.z * h.z;
-    if (depth > tall) { break; }
-    if (depth > tip) {
-      let low = min((depth - tip) / (tall - tip), 1.0);                // 0 at the tip, 1 at the root
-      let bend = (1.0 - low) * (1.0 - low) * (h.w - 0.5) * 0.8 * cell;
-      let side = abs(c.x * e.y - c.y * e.x + bend);
-      let half = 0.24 * cell * min(1.0, 0.25 + 2.2 * low);
-      let a = clamp((half - side) / px + 0.5, 0.0, 1.0) * min(1.0, 2.0 * half / px);
-      let deep = depth / tall;
-      sum += open * a * (1.32 - 1.05 * deep) * (0.78 + 0.44 * h.w); hue += open * a * (h.x - 0.5);
-      open *= 1.0 - a;
-      if (open < 0.03) { break; }
-    }
-    if (next.x < next.y) { at.x += go.x; next.x += inv.x * cell; } else { at.y += go.y; next.y += inv.y * cell; }
-  }
-  return vec2<f32>(sum + open * 0.30, hue);
-}
+` + GROUND + /* wgsl */`
 struct FOut { @location(0) col: vec4<f32>, @location(1) z: vec4<f32> };
 @fragment
 fn fs(@builtin(position) at: vec4<f32>) -> FOut {
@@ -385,47 +390,9 @@ fn fs(@builtin(position) at: vec4<f32>) -> FOut {
       size *= 0.36;
     }
     c *= exp(L.turn.w * g * smoothstep(0.015, 0.09, -d.z));
-    let tall = L.sh[0].w;
-    if (tall > 0.0) {                                                  // farther away it is the photograph's own grass
-      let show = smoothstep(0.05, 0.13, -d.z);
-      if (show > 0.0) {
-        // blades grow wider with distance, by doubling: about as wide on the picture everywhere
-        let px = t / F.intr.x; let lod = max(log2(px / 0.0011), 0.0); let k = floor(lod);
-        let flat = max(length(d.xy), 1e-3); let e = d.xy / flat; let slope = -d.z / flat;
-        let cell = 0.0085 * exp2(k);
-        var b = blades(p.xy, e, slope, tall, cell, px);
-        let more = smoothstep(0.6, 1.0, lod - k);
-        if (more > 0.0) { b = mix(b, blades(p.xy, e, slope, tall, 2.0 * cell, px), more); }
-        c *= mix(vec3<f32>(1.0), 1.12 * b.x * (1.0 + b.y * vec3<f32>(0.55, 0.12, -0.2)), show);
-      }
-    }
-    let q = (L.view * vec4<f32>(p, 1.0)).xyz;
-    let edge = min(min(q.x, 1.0 - q.x), min(q.y, 1.0 - q.y));
-    var a = 0.0;
-    if (edge > 0.0) {
-      // the edge is as wide as what casts it is far away: first the mean distance of what stands before the light
-      let per = L.look.y / (2.0 * L.dir.w);
-      var gap = 0.0; var hit = 1e-4;
-      for (var i = 0; i < 12; i++) {
-        let k = f32(i);
-        let s = textureSampleLevel(lightmap, smooth_, q.xy + sqrt((k + 0.5) / 12.0) * min(0.5 * per, 0.10) * vec2<f32>(cos(k * 2.39996), sin(k * 2.39996)), 0.0);
-        gap += max(q.z * s.x - s.y, 0.0) + max(q.z * s.z - s.w, 0.0); hit += s.x + s.z;
-      }
-      let rad = clamp(per * gap / hit, 0.004, 0.10);
-      for (var i = 0; i < 32; i++) {
-        let k = f32(i);
-        let s = textureSampleLevel(lightmap, smooth_, q.xy + sqrt((k + 0.5) / 32.0) * rad * vec2<f32>(cos(k * 2.39996), sin(k * 2.39996)), 0.0);
-        a += (1.0 - (1.0 - s.x) * (1.0 - s.z)) / 32.0;
-      }
-    }
-    c *= 1.0 - L.key.w * a * smoothstep(0.0, 0.06, edge);
-    let fw = vec2<f32>(F.shadow2.y, F.shadow2.z);
-    let e = p.xy - F.shadow.xy;
-    // the trunk (an ellipsoid of 0.44 x 0.17 m half axes) hides part of the sky from the ground
-    let high = max(L.look.z - F.shadow.z, 0.2);
-    let b = vec3<f32>(dot(e, fw) / 0.44, dot(e, vec2<f32>(-fw.y, fw.x)) / 0.17, high / 0.17);
-    let near = vec3<f32>(b.x / max(1.0, abs(b.x)) * max(abs(b.x) - 0.55, 0.0) * 2.6, b.y, b.z);
-    c *= 1.0 - (1.0 - L.key.w) * 0.85 * clamp(1.9 * near.z / pow(dot(near, near), 1.5) * near.z, 0.0, 0.8);
+    if (L.sh[0].w > 0.0) { c *= mix(1.0, 0.40 * exp(0.9 * noise(p.xy / 0.05) + 1.2 * noise(p.xy / 0.013)), near_(t)); }        // the soil between the blades (grass.js)
+    let shade = ground_light(p, 32);
+    c *= (1.0 - L.key.w * (1.0 - shade.x)) * (1.0 - (1.0 - L.key.w) * (1.0 - shade.y));
   }
   var o: FOut;
   o.col = vec4<f32>(srgb3(c) + (dice(vec2<i32>(at.xy)) - 0.5) / 255.0, 1.0);
