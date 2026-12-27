@@ -1,10 +1,11 @@
 // Everything on the GPU: buffers, pipelines, the guide dynamics, and one frame of drawing (one or two screen
 // regions, each with its own view: fur render, Gaussians or kernels). No DOM here.
-import * as S from './shaders.js?v=24';
+import * as S from './shaders.js?v=23';
 import * as S2 from './shaders_infra.js?v=24';
-import { rebuild } from './dyn.js?v=24';
-import { looseSkin, SKIN_DEFAULT } from './skin.js?v=24';
-import { buildFree } from './free.js?v=24';
+import * as SL from './shaders_light.js?v=34';
+import { rebuild } from './dyn.js?v=23';
+import { looseSkin, SKIN_DEFAULT } from './skin.js?v=23';
+import { buildFree } from './free.js?v=23';
 
 export const HOLD = 45;                  // rest frames after a clip, the fur settles (motion_run.py --extra-rest-frames 45)
 const DSTRIDE = 256;                     // dynamic uniform stride
@@ -146,9 +147,9 @@ export class FurRenderer {
     this.bScratch = empty((S.NBINS + 64) * 4);
     // GPU time per part of a frame (side 0): body pass, strand pass, sort, splat pass (timestamp-query, if offered)
     if (device.features.has('timestamp-query')) {
-      this.ts = { qs: device.createQuerySet({ type: 'timestamp', count: 8 }), busy: false,
-        res: device.createBuffer({ size: 64, usage: BU.QUERY_RESOLVE | BU.COPY_SRC }),
-        rb: device.createBuffer({ size: 64, usage: BU.MAP_READ | BU.COPY_DST }) };
+      this.ts = { qs: device.createQuerySet({ type: 'timestamp', count: 10 }), busy: false,
+        res: device.createBuffer({ size: 80, usage: BU.QUERY_RESOLVE | BU.COPY_SRC }),
+        rb: device.createBuffer({ size: 80, usage: BU.MAP_READ | BU.COPY_DST }) };
     }
     this.passMs = null;
     this.bBlocks = empty(256 * 4);
@@ -250,6 +251,108 @@ export class FurRenderer {
     }
     this.bgBg = [0, 1].map((i) => bg(this.pBg, [[0, this.bFrame[i]]]));
     this.bgShadow = [0, 1].map((i) => bg(this.pShadow, [[0, this.bFrame[i]]]));
+  }
+
+  // ------------------------------------------------------------------------------------------- texture and light
+  // f: { info (light.json), hairs, body_uv, body_n (bytes), textures: { name: ImageBitmap }, eyes: ImageBitmap,
+  //      env (float16 [maps, 32, 64, 4]), pictures: { map id: ImageBitmap } }
+  initLight(f) {
+    if (!this.pStr2) return;
+    const dev = this.device, TU = GPUTextureUsage, LM = SL.LMAP;
+    const tex = (size, format, usage) => dev.createTexture({ size, format, usage });
+    const picture = (bmp) => {
+      const t = tex([bmp.width, bmp.height], 'rgba8unorm', TU.TEXTURE_BINDING | TU.COPY_DST | TU.RENDER_ATTACHMENT);
+      dev.queue.copyExternalImageToTexture({ source: bmp }, { texture: t }, [bmp.width, bmp.height]); return t;
+    };
+    const rows = Math.ceil(this.R / 1024), h = new Uint32Array(1024 * rows * 4); h.set(new Uint32Array(f.hairs));
+    const hairs = tex([1024, rows], 'rgba32uint', TU.TEXTURE_BINDING | TU.COPY_DST);
+    dev.queue.writeTexture({ texture: hairs }, h, { bytesPerRow: 1024 * 16 }, [1024, rows]);
+    const both = TU.TEXTURE_BINDING | TU.STORAGE_BINDING;
+    this.lt = { hairs, skins: Object.fromEntries(Object.entries(f.textures).map(([k, b]) => [k, picture(b)])), eyes: picture(f.eyes),
+      corner: this.mk(new Uint32Array(f.body_uv)), bn: this.mk(new Uint32Array(f.body_n)), grid: this.empty(LM * LM * 8),
+      z: tex([LM, LM], 'r32float', TU.TEXTURE_BINDING | TU.RENDER_ATTACHMENT), depth: tex([LM, LM], 'depth24plus', TU.RENDER_ATTACHMENT),
+      half: tex([LM, LM], 'rgba16float', both), map: tex([LM, LM], 'rgba16float', both),
+      u: this.empty(SL.LIGHT_BYTES, this.BU.UNIFORM), buf: new ArrayBuffer(SL.LIGHT_BYTES),
+      sampler: dev.createSampler({ magFilter: 'linear', minFilter: 'linear' }), round: dev.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat' }),
+      skin: f.info.textures[0], dir: [0, 0, 1], turn: 0, gloss: 1 };
+    this.lt.envs = Object.fromEntries(f.info.envs.map((e, i) => {
+      const g = tex([64, 32], 'rgba16float', TU.TEXTURE_BINDING | TU.COPY_DST);
+      dev.queue.writeTexture({ texture: g }, f.env, { offset: i * 16384, bytesPerRow: 512 }, [64, 32]);
+      return [e.id, { ...e, gloss: g, picture: picture(f.pictures[e.id]) }];
+    }));
+    this.lt.env = f.info.envs[0].id;
+    const e = new Float32Array(this.lt.buf);
+    f.info.eyes.forEach((y, i) => { e.set(y.disc, 68 + 16 * i); y.rows.forEach((r, k) => e.set(r, 72 + 16 * i + 4 * k)); });
+    const mod = (code, label) => {
+      const m = dev.createShaderModule({ code, label });
+      m.getCompilationInfo().then((info) => { for (const msg of info.messages) if (msg.type === 'error') console.error(label, msg.lineNum, msg.message); }); return m;
+    };
+    const cp = (code, label) => dev.createComputePipeline({ label, layout: 'auto', compute: { module: mod(code, label), entryPoint: 'main' } });
+    const rp = (code, label, targets, write, compare) => { const m = mod(code, label); return dev.createRenderPipeline({ label, layout: 'auto', vertex: { module: m, entryPoint: 'vs' },
+      fragment: { module: m, entryPoint: 'fs', targets }, primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: write, depthCompare: compare } }); };
+    const L = this.lt, format = this.format;
+    L.pStr = cp(SL.STRANDS_LIT, 'strands lit'); L.pCast = cp(SL.CAST, 'light: hairs'); L.pGather = cp(SL.GATHER, 'light: gather'); L.pGather2 = cp(SL.GATHER2, 'light: gather 2');
+    L.pDepth = rp(SL.BODY_DEPTH, 'light: body', [{ format: 'r32float' }], true, 'less');
+    L.pBody = rp(SL.BODY_LIT, 'body lit', [{ format }, { format: 'r32float' }], true, 'less-equal');
+    L.pSky = rp(SL.SKY, 'environment', [{ format }, { format: 'r32float', writeMask: 0 }], false, 'always');
+    L.bgGather = this.bg(L.pGather, [[0, L.u], [1, L.grid], [2, L.z], [3, L.half]]);
+    L.bgGather2 = this.bg(L.pGather2, [[0, L.half], [1, L.map]]);
+    this.makeLightBG();
+  }
+  // bind group of buffers, textures and samplers
+  bind(pipe, entries) {
+    return this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: entries.map(([binding, r]) => ({ binding,
+      resource: r instanceof GPUSampler ? r : r instanceof GPUTexture ? r.createView() : { buffer: r } })) });
+  }
+  // the groups that change with the clip, the window or the chosen texture
+  makeLightBG() {
+    const L = this.lt; if (!L || !this.clip || !this.texZ) return;
+    const J = this.clip.bJoints, skin = L.skins[L.skin], E = L.envs[L.env];
+    L.bgSky = [0, 1].map((i) => this.bind(L.pSky, [[0, this.bFrame[i]], [10, L.u], [13, L.map], [14, L.sampler], [16, E.picture], [17, L.round]]));
+    L.bgDepth = this.bind(L.pDepth, [[0, this.bFrame[0]], [1, J], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [10, L.u]]);
+    L.bgCast = this.bind(L.pCast, [[0, this.bFrame[0]], [1, J], [2, this.bStrand], [3, this.bGauss], [4, this.bGst], [5, L.grid], [8, L.z], [9, this.bSOut], [10, L.u], [11, L.hairs]]);
+    L.bgStr = [0, 1].map((i) => this.bind(L.pStr, [[0, this.bFrame[i]], [1, J], [2, this.bStrand], [3, this.bGauss], [4, this.bGst], [5, this.bRecG], [6, this.bRecC], [7, this.bScratch],
+      [8, this.texZ], [9, this.bSOut], [10, L.u], [11, L.hairs], [12, skin], [13, L.map], [16, E.gloss], [17, L.round]]));
+    L.bgBody = [0, 1].map((i) => this.bind(L.pBody, [[0, this.bFrame[i]], [1, J], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [5, L.corner], [6, L.bn], [10, L.u], [12, skin],
+      [13, L.map], [14, L.sampler], [15, L.eyes], [16, E.gloss], [17, L.round]]));
+  }
+  setSkin(name) { if (this.lt && this.lt.skins[name]) { this.lt.skin = name; this.makeLightBG(); } }
+  // the environment map and its turn about the vertical (radians)
+  setEnv(id, turn) {
+    const L = this.lt; if (!L || !L.envs[id]) return;
+    if (L.env !== id) { L.env = id; this.makeLightBG(); }
+    const e = L.envs[id], a = turn - 2 * Math.PI * e.u, h = e.el * Math.PI / 180;
+    L.turn = turn; L.dir = [Math.cos(h) * Math.cos(a), Math.cos(h) * Math.sin(a), Math.sin(h)];
+  }
+  // the light's camera follows the animal, in whole texels (no crawling shadow edges)
+  writeLight(centre) {
+    const L = this.lt, f = new Float32Array(L.buf), half = 0.85, d = L.dir, up = [0, 0, 1];
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const unit = (a) => { const n = Math.hypot(...a) || 1; return a.map((v) => v / n); }, dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const z = d.map((v) => -v), x = unit(cross(z, Math.abs(d[2]) > 0.999 ? [0, 1, 0] : up)), y = cross(z, x), step = 2 * half / SL.LMAP;
+    const row = (a, k, at) => { for (let i = 0; i < 3; i++) f[4 * i + k] = a[i]; f[12 + k] = at; };
+    row(x.map((v) => v / (2 * half)), 0, 0.5 - Math.round(dot(x, centre) / step) * step / (2 * half));
+    row(y.map((v) => v / (2 * half)), 1, 0.5 - Math.round(dot(y, centre) / step) * step / (2 * half));
+    row(z, 2, -dot(z, centre)); row([0, 0, 0], 3, 1);
+    const E = L.envs[L.env], round = L.turn / (2 * Math.PI);
+    f.set([...d, half], 16); f.set([L.gloss, E.soft, centre[2], 0.0108], 20); f.set([...E.key, E.share], 24);
+    f.set([Math.cos(L.turn), Math.sin(L.turn), round - Math.floor(round), E.grain], 28);
+    E.sh.forEach((c, i) => f.set(c, 32 + 4 * i));
+    this.device.queue.writeBuffer(L.u, 0, L.buf);
+  }
+  encodeLight(enc, timing) {
+    const L = this.lt, n = Math.ceil(SL.LMAP / 8);
+    enc.clearBuffer(L.grid);
+    const rp = enc.beginRenderPass({ ...(timing ? { timestampWrites: { querySet: this.ts.qs, beginningOfPassWriteIndex: 8 } } : {}),
+      colorAttachments: [{ view: L.z.createView(), clearValue: { r: 1e30, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
+      depthStencilAttachment: { view: L.depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' } });
+    rp.setPipeline(L.pDepth); rp.setBindGroup(0, L.bgDepth); rp.draw(this.bodyF.length); rp.end();
+    const ps = enc.beginComputePass(timing ? { timestampWrites: { querySet: this.ts.qs, endOfPassWriteIndex: 9 } } : {});
+    ps.setPipeline(L.pCast); ps.setBindGroup(0, L.bgCast); ps.dispatchWorkgroups(Math.ceil(this.R / 256));
+    ps.setPipeline(L.pGather); ps.setBindGroup(0, L.bgGather); ps.dispatchWorkgroups(n, n);
+    ps.setPipeline(L.pGather2); ps.setBindGroup(0, L.bgGather2); ps.dispatchWorkgroups(n, n);
+    ps.end();
   }
 
   // ------------------------------------------------------------------------------------------- dynamics parameters
@@ -384,6 +487,7 @@ export class FurRenderer {
       [4, this.bGst], [5, this.bRecs], [6, this.bKeys], [7, this.bScratch], [8, this.texZ], [9, this.bSOut]]));
     if (this.pStr2) this.bgStr2 = [0, 1].map((i) => this.bg(this.pStr2, [[0, this.bFrame[i]], [1, this.clip.bJoints], [2, this.bStrand], [3, this.bGauss],
       [4, this.bGst], [5, this.bRecG], [6, this.bRecC], [7, this.bScratch], [8, this.texZ], [9, this.bSOut]]));
+    this.makeLightBG();
   }
   resize(W, H) {
     if (W === this.W && H === this.H) return;
@@ -500,7 +604,12 @@ export class FurRenderer {
     const pSplat = v24 ? this.pSplat2 : this.pSplat, bgSplat = v24 ? this.bgSplat2 : this.bgSplat;
     const timed = this.ts && !this.ts.busy;
     const tsw = (i, a) => (timed && i === 0 ? { timestampWrites: { querySet: this.ts.qs, beginningOfPassWriteIndex: a, endOfPassWriteIndex: a + 1 } } : {});
+    const isLit = (sd) => v24 && !!this.lt && sd.fur && sd.colour === SL.LIT;
+    const lit = o.sides.some(isLit);
+    if (lit) this.writeLight([c.cen[3 * fi], c.cen[3 * fi + 1], c.cen[3 * fi + 2]]);
+    let mapped = false;
     o.sides.forEach((sd, i) => {
+      const litSide = isLit(sd);
       const fu = new Uint32Array(this.frameBuf), ff = new Float32Array(this.frameBuf);
       ff.set(o.cam.m, 0);
       ff[16] = o.cam.pos[0]; ff[17] = o.cam.pos[1]; ff[18] = o.cam.pos[2]; ff[19] = 0;
@@ -521,6 +630,7 @@ export class FurRenderer {
       device.queue.writeBuffer(this.bFrame[i], 0, this.frameBuf);
       const sx = Math.max(0, Math.floor(sd.x0)), sw = Math.max(1, Math.min(W, Math.ceil(sd.x1)) - sx);
       const first = i === 0;
+      if (lit && !mapped) { this.encodeLight(enc, timed); mapped = true; }      // (reads the first side's frame: slot, bend, solo)
       // backdrop, shadow, body
       {
         const rp = enc.beginRenderPass({ ...tsw(i, 0),
@@ -528,15 +638,19 @@ export class FurRenderer {
             { view: this.texZ.createView(), clearValue: { r: 1e30, g: 0, b: 0, a: 0 }, loadOp: first ? 'clear' : 'load', storeOp: 'store' }],
           depthStencilAttachment: { view: this.texDepth.createView(), depthClearValue: 1, depthLoadOp: first ? 'clear' : 'load', depthStoreOp: 'store' } });
         rp.setScissorRect(sx, 0, sw, H);
-        rp.setPipeline(this.pBg); rp.setBindGroup(0, this.bgBg[i]); rp.draw(3);
-        rp.setPipeline(this.pShadow); rp.setBindGroup(0, this.bgShadow[i]); rp.draw(6);
-        rp.setPipeline(this.pBody); rp.setBindGroup(0, c.bgBody[i]); rp.draw(this.bodyF.length);
+        if (litSide) { rp.setPipeline(this.lt.pSky); rp.setBindGroup(0, this.lt.bgSky[i]); rp.draw(3); }
+        else {
+          rp.setPipeline(this.pBg); rp.setBindGroup(0, this.bgBg[i]); rp.draw(3);
+          rp.setPipeline(this.pShadow); rp.setBindGroup(0, this.bgShadow[i]); rp.draw(6);
+        }
+        const skinned = litSide && sd.body === 1;
+        rp.setPipeline(skinned ? this.lt.pBody : this.pBody); rp.setBindGroup(0, skinned ? this.lt.bgBody[i] : c.bgBody[i]); rp.draw(this.bodyF.length);
         rp.end();
       }
       if (sd.fur) {
         enc.clearBuffer(this.bScratch, 0, S.NBINS * 4);
         const pa = enc.beginComputePass(tsw(i, 2));
-        pa.setPipeline(pStr); pa.setBindGroup(0, bgStr[i]); pa.dispatchWorkgroups(Math.ceil(R / 64));
+        pa.setPipeline(litSide ? this.lt.pStr : pStr); pa.setBindGroup(0, litSide ? this.lt.bgStr[i] : bgStr[i]); pa.dispatchWorkgroups(Math.ceil(R / 64));
         pa.end();
         const ps = enc.beginComputePass(tsw(i, 4));
         ps.setBindGroup(0, this.bgScan);
@@ -572,7 +686,7 @@ export class FurRenderer {
     this.lastFy = o.fy;
     const depthReq = o.depthAt ? this.depthCopy(enc, o.depthAt, o.cam, o.fy) : null;
     const stamp = timed && o.sides[0].fur;
-    if (stamp) { enc.resolveQuerySet(this.ts.qs, 0, 8, this.ts.res, 0); enc.copyBufferToBuffer(this.ts.res, 0, this.ts.rb, 0, 64); }
+    if (stamp) { enc.resolveQuerySet(this.ts.qs, 0, 10, this.ts.res, 0); enc.copyBufferToBuffer(this.ts.res, 0, this.ts.rb, 0, 80); }
     let grab = null;      // pixels of this frame, copied in its own command buffer (fur.rnd.grab())
     if (this.grabReq) {
       const row = Math.ceil(W * 4 / 256) * 256;
@@ -586,7 +700,7 @@ export class FurRenderer {
       this.ts.last = this.ts.rb.mapAsync(GPUMapMode.READ).then(() => {
         const t = new BigInt64Array(this.ts.rb.getMappedRange().slice(0)); this.ts.rb.unmap(); this.ts.busy = false;
         const ms = (a) => Number(t[a + 1] - t[a]) / 1e6;
-        this.passMs = { body: ms(0), strands: ms(2), sort: ms(4), splat: ms(6), total: Number(t[7] - t[0]) / 1e6, path: v24 ? 'v24' : 'v23' };
+        this.passMs = { body: ms(0), strands: ms(2), sort: ms(4), splat: ms(6), light: lit ? ms(8) : 0, total: Number(t[7] - (lit ? t[8] : t[0])) / 1e6, path: v24 ? 'v24' : 'v23' };
         return this.passMs;
       });
     }

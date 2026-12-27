@@ -291,6 +291,26 @@ body:has(#adv.open) #advbtn { background: var(--on); color: var(--ink); }      /
 #lmsg { font-size: 11.5px; color: var(--ink-3); margin-top: 8px; font-variant-numeric: tabular-nums; }
 
 /* ---------------------------------------------------------------- narrower windows */
+/* ---------------------------------------------------------------- right: the look of the fur and its environment */
+.looks { position: fixed; right: 20px; top: 58px; width: 212px; z-index: 1; display: flex; flex-direction: column; gap: 8px; }
+.looks > .seg { height: var(--h); }
+.looks .seg.full { display: flex; }
+.looks .seg.full button { flex: 1; padding: 0 6px; }
+.looks .envpanel { position: static; padding: 9px 10px 10px; background: var(--glass-read); }
+.envpanel .second { margin-top: 9px; }
+.envpanel .row label { flex: none; }
+.envpanel .row input { flex: 1; min-width: 0; margin: 0 4px 0 8px; }
+/* over the photograph the brand sits on glass like everything else */
+.lit .brand { left: 14px; top: 12px; padding: 9px 14px 8px 11px; border-radius: 14px; background: var(--glass-read);
+  -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--edge), var(--shadow); }
+.envs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 7px; }
+.envs button { position: relative; height: 48px; border-radius: 8px; background-size: cover; background-position: center; overflow: hidden;
+  box-shadow: 0 0 0 1px var(--hair-2); transition: box-shadow .15s; }
+.envs button span { position: absolute; left: 0; right: 0; bottom: 0; padding: 9px 7px 3px; text-align: left; font-size: 11px; font-weight: 600; color: #fff;
+  background: linear-gradient(rgba(20, 16, 32, 0), rgba(20, 16, 32, .62)); }
+.envs button:hover { box-shadow: 0 0 0 1px rgba(43, 35, 67, .45); }
+.envs button.on { box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--ink); }
+
 @media (max-width: 1344px) {                 /* the Advanced sheet would cover the end of the player bar */
   #adv { bottom: 66px; }
 }
@@ -309,12 +329,21 @@ body:has(#adv.open) #advbtn { background: var(--on); color: var(--ink); }      /
 @media (max-width: 760px) {
   .brand .subtitle { display: none; }
   .views { top: auto; bottom: 64px; }
-  .hint { top: auto; bottom: 102px; }
+  .hint { top: 106px; }
   #divider, body:has(#hint.show) #divider { --tt: 60px; --lb: 100px; }
-  body:has(#hint.show) #divider { --lb: 134px; }
   .gtools, .klegend { bottom: 102px; }
   .tools { top: 64px; transform: none; }
   .toolpanel { top: 102px !important; }
   .leftstack { display: none; }
-  .motions { flex-wrap: wrap; justify-content: flex-end; max-width: 60vw; height: auto; border-radius: 15px; }
+  .brand .logo { height: 17px; }
+  .lit .brand { left: 10px; top: 14px; padding: 9px 11px; }
+  /* the look and its environment sit above the views: one row of pictures */
+  .looks { left: 10px; right: 10px; top: auto; bottom: 102px; width: auto; }
+  .looks .envpanel { padding: 7px 10px 8px; }
+  .envpanel .ph { display: none; }
+  .envs { display: flex; overflow-x: auto; gap: 7px; margin: 0 -10px 5px; padding: 4px 14px 5px; scrollbar-width: none; }
+  .envs button { flex: 0 0 82px; height: 42px; }
+  .envpanel .seg.small { margin-top: 5px; }
+  body:has(.toolpanel[style*="block"]) .envpanel, body:has(.gtools[style*="block"]) .looks, body:has(.klegend[style*="block"]) .looks { display: none !important; }
+  .motions { flex-wrap: wrap; justify-content: flex-end; max-width: 55vw; right: 10px; height: auto; border-radius: 15px; }
 }

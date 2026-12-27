@@ -11,7 +11,7 @@
 //    offset in standard deviations along the axes (exact under linear interpolation), so sigma is one dot product.
 //  - Whole strands that cannot reach the screen are dropped before their bend, colour and Gaussian work (a
 //    conservative bound: reach of the strand + 3 sigma of its widest Gaussian, with the projection's off-axis gain).
-import { STRANDS, PICK, FRAME_STRUCT, SENTINEL } from './shaders.js?v=24';
+import { STRANDS, PICK, FRAME_STRUCT, SENTINEL } from './shaders.js?v=23';
 
 export const RECG_WORDS = 4;                                   // u32 per Gaussian in the 2D record buffer
 export const RECC_WORDS = 3;                                   // u32 per Gaussian in the colour buffer

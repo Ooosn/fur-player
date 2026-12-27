@@ -23,7 +23,9 @@ export const FREE = {
 
 // views: what each half of the screen draws
 export const VIEWS = {
-  fur: { zh: '毛发渲染', en: 'Fur', style: 0, colour: 0, body: 1, fur: true, kernels: false },
+  // the fur in the chosen look and, for Compare, in the other one (LOOKS; colour 9: shaders_light.js)
+  fur: { zh: '毛发渲染', en: 'Fur', style: 0, colour: 9, body: 1, fur: true, kernels: false },
+  other: { zh: '毛发渲染', en: 'Fur', style: 0, colour: 0, body: 1, fur: true, kernels: false },
   gauss: { zh: '高斯', en: 'Gaussians', style: 3, colour: 5, body: 2, fur: true, kernels: false },
   kernels: { zh: '场的核', en: 'Kernels', style: 0, colour: 0, body: 2, fur: false, kernels: true },
 };
@@ -67,7 +69,7 @@ export const STRAND_MODES = [
 export const DEFAULT_STRAND_MODE = 1;
 export const STRAND_SLIDERS = [
   // scales the per-strand jitter of frequency, damping, gain, lag, blend weights and how the hand catches each strand
-  { key: 'variation', zh: '逐根差异', en: 'Strand variation', unit: '', min: 0, max: 2, step: 0.05, value: 1 },
+  { key: 'variation', zh: '逐根差异', en: 'Strand variation', unit: '', min: 0, max: 2, step: 0.05, value: 1.1 },
   // mode 2: velocity friction toward the strands around (per second); high = locks, low = single strands
   { key: 'coh', zh: '邻毛牵连', en: 'Strand cohesion', unit: '/s', min: 0, max: 100, step: 1, value: 25, mode: 2 },
 ];
@@ -104,6 +106,7 @@ export const ABOUT = {
     { what: { zh: '本项目的毛发重建', en: 'Fur reconstruction (this project)' }, lic: 'Apache-2.0' },     // the author's choice, 11-20
     { what: { zh: '狗的动作捕捉：Zhang, Starke, Komura, Saito 2018（AI4Animation）', en: 'Dog motion capture: Zhang, Starke, Komura, Saito 2018 (AI4Animation)' },
       lic: 'CC BY-NC 4.0', note: { zh: '非商业用途', en: 'non-commercial' } },
+    { what: { zh: '环境贴图：Greg Zaal，Poly Haven', en: 'Environment maps: Greg Zaal, Poly Haven' }, lic: 'CC0' },
     { what: { zh: '高斯投影（移植自 gsplat）', en: 'Gaussian projection (ported from gsplat)' }, lic: 'Apache-2.0' },
   ],
   // [X] is drawn as a key, the rest as plain text; ' / ' separates alternatives
@@ -150,9 +153,28 @@ export const TOOLS = [
     hint: { zh: '在毛上按住拖动来抚摸；拖动背景旋转视角', en: 'Press and drag over the coat to stroke it; drag the background to orbit' },
     sliders: [
       { key: 'size', zh: '手掌大小', en: 'Hand size', unit: ' cm', min: 3, max: 14, step: 0.5, value: 7 },
-      { key: 'force', zh: '力度', en: 'Strength', unit: '', min: 0.1, max: 2, step: 0.05, value: 1 },
+      { key: 'force', zh: '力度', en: 'Strength', unit: '', min: 0.1, max: 2, step: 0.05, value: 1.1 },
       { key: 'press', zh: '下压', en: 'Press down', unit: '', min: 0, max: 1, step: 0.05, value: 0.4 },
     ] },
+];
+// what the fur shows: the colours its Gaussians were trained with, or the texture of the mesh under an environment map
+export const LOOKS = [
+  { id: 'gauss', zh: '高斯外观', en: 'Gaussian look' },
+  { id: 'mesh', zh: '贴图外观', en: 'Mesh texture' },
+];
+// the environment maps (light/env_ID.png, thumb_ID.jpg; made by tools/envs.py)
+export const ENVS = [
+  { id: 'meadow', zh: '草地日出', en: 'Meadow' },
+  { id: 'park', zh: '公园', en: 'Park' },
+  { id: 'seaside', zh: '海边日落', en: 'Seaside' },
+  { id: 'city', zh: '城市', en: 'City' },
+  { id: 'room', zh: '室内', en: 'Room' },
+  { id: 'studio', zh: '摄影棚', en: 'Studio' },
+];
+// the body's textures (light/NAME.png)
+export const SKINS = [
+  { id: 'original', zh: '黑白', en: 'Black & white' },
+  { id: 'chestnut', zh: '栗色', en: 'Chestnut' },
 ];
 // stroke: acceleration (m/s^2) at strength 1; each guide's equilibrium moves by a / omega^2, saturated at 0.75
 // of its length (shaders.js DRIVE). strokeSpeed: hand speed (m/s) at which the hand combs fully (slower = more pressing).
@@ -187,7 +209,7 @@ export const TEXT = {
     noWebGPU: '这个浏览器不支持 WebGPU。请用 Chrome 或 Edge（113 以上），或 Safari（iOS / macOS 26 以上）打开。',
     tooBig: (need, have) => `显卡缓冲区上限不够：需要 ${need} MB，这块显卡只给 ${have} MB。`,
     deviceLost: '显卡连接中断，请刷新页面。',
-    interact: '互动', settings: '设置', toolOff: '再点一次退出',
+    environment: '环境光', turnEnv: '方向', skinTexture: '贴图', interact: '互动', settings: '设置', toolOff: '再点一次退出',
     strandMotion: '逐根运动', strandErr: '逐根动力学无法在这块显卡上编译，已用场的核', hideStats: '隐藏（底栏的“统计”可以再打开）',
   },
   en: {
@@ -216,7 +238,7 @@ export const TEXT = {
     noWebGPU: 'This browser has no WebGPU. Please open the page in Chrome or Edge (113 or later) or Safari (iOS / macOS 26 or later).',
     tooBig: (need, have) => `The GPU buffer limit is too small: ${need} MB needed, ${have} MB available.`,
     deviceLost: 'The GPU connection was lost; please reload the page.',
-    interact: 'Interact', settings: 'Settings', toolOff: 'Click again to leave',
+    environment: 'Environment', turnEnv: 'Direction', skinTexture: 'Texture', interact: 'Interact', settings: 'Settings', toolOff: 'Click again to leave',
     strandMotion: 'Strand motion', strandErr: 'Per-strand dynamics did not compile on this GPU; using kernels', hideStats: 'Hide (Statistics in the bar shows it again)',
   },
 };

@@ -1,9 +1,9 @@
 // Page logic: loading, interface, camera, interaction tools, frame loop. GPU work is in renderer.js, names and defaults
 // in config.js.
-import { FurRenderer } from './renderer.js?v=24';
-import { Orbit, sub, norm, add, scl } from './camera.js?v=24';
-import * as C from './config.js?v=24';
-import { SKIN_DEFAULT } from './skin.js?v=24';
+import { FurRenderer } from './renderer.js?v=34';
+import { Orbit, sub, norm, add, scl } from './camera.js?v=23';
+import * as C from './config.js?v=36';
+import { SKIN_DEFAULT } from './skin.js?v=23';
 
 const $ = (id) => document.getElementById(id);
 const qs = new URLSearchParams(location.search);
@@ -23,12 +23,13 @@ const st = {
   // how strands move (config.js STRAND_MODES); URL ?strands=0|1|2
   strandMode: qs.get('strands') !== null ? +qs.get('strands') : C.DEFAULT_STRAND_MODE, strandErr: null,
   sparams: Object.fromEntries(C.STRAND_SLIDERS.map((s) => [s.key, s.value])),
+  look: 'mesh', env: qs.get('env') || C.ENVS[0].id, turn: 0, yaw0: 0, skinName: C.SKINS[0].id,
   toolCfg: Object.fromEntries(C.TOOLS.map((t) => [t.id, Object.fromEntries(t.sliders.map((s) => [s.key, s.value]))])),
 };
 // pointer state of the tools: hover (client px), hit = body point under the pointer (read back from the body depth),
 // the hand's direction and speed on the body, time of the last touch, time of the gusts
 const tch = { hover: null, hit: null, pressing: false, dir: [1, 0, 0], speed: 0, lastW: null, lastT: 0, lastAct: -1e9, time: 0, holdAcc: 0, lastZ: 0 };
-if (st.compare && st.view === 'fur') st.view = 'gauss';
+if (st.compare && st.view === 'fur') st.view = 'other';
 const T = () => C.TEXT[st.lang];
 
 // ------------------------------------------------------------------------------------------------ loading
@@ -42,13 +43,20 @@ async function fetchBin(url, onBytes) {
 }
 async function loadAsset() {
   const manifest = await (await fetch('data/manifest.json', { cache: 'no-cache' })).json();
-  const total = manifest.total_bytes; let got = 0;
+  const info = await (await fetch('light/light.json', { cache: 'no-cache' })).json();
+  const total = manifest.total_bytes + info.bytes; let got = 0;
   const onBytes = (n) => { got += n; $('lfill').style.width = `${(100 * got / total).toFixed(1)}%`;
     $('lmsg').textContent = `${T().loading} ${(got / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`; };
   const names = Object.keys(manifest.files); const files = {}; let i = 0;
   const worker = async () => { while (i < names.length) { const nm = names[i++]; files[nm] = await fetchBin(`data/${nm}.bin`, onBytes); } };
-  await Promise.all([worker(), worker(), worker(), worker()]);
-  return { manifest, files };
+  // the body's textures and what the light needs (tools/player.py, tools/envs.py)
+  const bin = (n) => fetchBin(`light/${n}.bin`, onBytes);
+  const bmp = async (n) => createImageBitmap(new Blob([await fetchBin(`light/${n}.png`, onBytes)], { type: 'image/png' }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const [hairs, body_uv, body_n, env, eyes, ...pics] = await Promise.all([bin('hairs'), bin('body_uv'), bin('body_n'), bin('env'), bmp('eyes'),
+    ...info.textures.map(bmp), ...info.envs.map((e) => bmp(`env_${e.id}`)), worker(), worker(), worker(), worker()]);
+  const n = info.textures.length;
+  return { manifest, files, light: { info, hairs, body_uv, body_n, env, eyes, textures: Object.fromEntries(info.textures.map((t, k) => [t, pics[k]])),
+    pictures: Object.fromEntries(info.envs.map((e, k) => [e.id, pics[n + k]])) } };
 }
 
 // ------------------------------------------------------------------------------------------------ interface text
@@ -174,12 +182,15 @@ function buildMotions() {
 function buildViews() {
   const host = $('viewseg'); host.innerHTML = '';
   for (const [id, v] of Object.entries(C.VIEWS)) {
+    if (id === 'other') continue;
     const b = document.createElement('button'); b.textContent = v[st.lang];
-    if (id === st.view) b.className = 'on';
+    if (id === (st.view === 'other' ? 'fur' : st.view)) b.className = 'on';
     b.onclick = () => selectView(id); host.appendChild(b);
   }
+  buildLooks();
   $('compare').classList.toggle('on', st.compare);
-  $('tagL').textContent = C.VIEWS.fur[st.lang]; $('tagR').textContent = C.VIEWS[st.view][st.lang];
+  const look = (same) => C.LOOKS.find((l) => (l.id === st.look) === same)[st.lang];
+  $('tagL').textContent = look(true); $('tagR').textContent = st.view === 'other' ? look(false) : C.VIEWS[st.view][st.lang];
 }
 function buildPresets() {
   const host = $('presetseg'); host.innerHTML = '';
@@ -249,7 +260,7 @@ function buildTools() {
       const val = st.toolCfg[t.id][s.key], dig = s.step < 0.1 ? 2 : 1;
       row.innerHTML = `<label>${s[st.lang]}</label><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${val}"><span class="v">${(+val).toFixed(dig)}${s.unit}</span>`;
       const inp = row.querySelector('input'), sp = row.querySelector('.v');
-      inp.oninput = () => { st.toolCfg[t.id][s.key] = +inp.value; sp.textContent = (+inp.value).toFixed(dig) + s.unit; updateCursor(); };
+      inp.oninput = () => { st.toolCfg[t.id][s.key] = +inp.value; sp.textContent = (+inp.value).toFixed(dig) + s.unit; updateCursor(); dirty = true; };
       sh.appendChild(row);
     }
     pan.style.display = 'block';
@@ -260,11 +271,38 @@ function buildTools() {
   hint.textContent = t ? t.hint[st.lang] : ''; hint.classList.toggle('show', !!t);
   $('cv').classList.toggle('grab', !st.tool);
 }
+function buildLooks() {                 // what the fur shows; the environment and the texture belong to the mesh's look
+  const seg = (host, list, now, pick) => {
+    host.innerHTML = '';
+    for (const s of list) {
+      const b = document.createElement('button'); b.textContent = s[st.lang];
+      if (s.id === now) b.className = 'on';
+      b.onclick = () => pick(s.id); host.appendChild(b);
+    }
+  };
+  seg($('lookseg'), C.LOOKS, !st.compare && st.view !== 'fur' ? null : st.look, selectLook);
+  seg($('skinseg'), C.SKINS, st.skinName, (id) => { st.skinName = id; rnd.setSkin(id); buildLooks(); dirty = true; });
+  const host = $('envs'); host.innerHTML = '';
+  for (const e of C.ENVS) {
+    const b = document.createElement('button'); b.style.backgroundImage = `url(light/thumb_${e.id}.jpg)`;
+    b.appendChild(document.createElement('span')).textContent = e[st.lang];
+    if (e.id === st.env) b.className = 'on';
+    b.onclick = () => { st.env = e.id; buildLooks(); dirty = true; }; host.appendChild(b);
+  }
+  $('envturn').value = st.turn; $('envturn_v').textContent = `${st.turn}°`;
+  const lit = st.look === 'mesh' ? st.view === 'fur' || st.compare : st.compare && st.view === 'other';
+  $('envpanel').style.display = lit ? 'block' : 'none';
+  document.body.classList.toggle('lit', st.look === 'mesh' && (st.view === 'fur' || st.compare));
+}
+function selectLook(id) {
+  st.look = id; if (!st.compare) st.view = 'fur';
+  buildViews(); updatePanels(); dirty = true;
+}
 function setTool(id) {
   const was = st.tool;
   st.tool = st.tool === id ? null : id;
   tch.pressing = false; tch.hit = null;
-  if (st.tool && !was) {
+  if (st.tool === 'stroke' && was !== 'stroke') {
     if (!st.dyn) { st.dyn = true; rnd.reset(); }
     // a still dog to touch: pause; a running clip goes back to its first frame (the standing pose for walk, trot, shake)
     if (st.playing) { st.playing = false; rnd.seek(0); }
@@ -282,8 +320,8 @@ function updateCursor() {
   const br = $('brush');
   const h = tch.hover, hit = hitNow(400);
   br.style.display = st.tool === 'stroke' && h ? 'block' : 'none';
-  $('cv').classList.toggle('tooling', !!(st.tool && h && (hit || tch.pressing)));
-  if (!st.tool || !h) return;
+  $('cv').classList.toggle('tooling', !!(st.tool === 'stroke' && h && (hit || tch.pressing)));
+  if (st.tool !== 'stroke' || !h) return;
   const cv = $('cv');
   const z = hit ? hit.z : (tch.lastZ || orbit.dist);
   const rpx = Math.max(6, toolRadius() * 1.5 * cv.clientHeight / z);      // fy = 1.5 H (render), here in CSS px
@@ -382,12 +420,13 @@ function selectMotion(id) {
   loadMotion(m); acc = 0; st.playing = true; buildMotions(); updatePanels(); dirty = true;
 }
 function selectView(id) {
-  if (id === 'fur') { st.compare = false; st.view = 'fur'; } else st.view = id;
+  st.view = id === 'fur' && st.compare ? 'other' : id;
   buildViews(); updatePanels(); dirty = true;
 }
 function toggleCompare() {
   st.compare = !st.compare;
-  if (st.compare && st.view === 'fur') st.view = 'gauss';
+  if (!st.compare && st.view === 'other') st.view = 'fur';
+  if (st.compare && st.view === 'fur') st.view = 'other';
   buildViews(); updatePanels(); dirty = true;
 }
 function applySkin() {                // reload the clip with the new loose skin and continue at the same frame
@@ -422,12 +461,13 @@ async function main() {
   if (!navigator.gpu) { $('lmsg').textContent = T().noWebGPU; return; }
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) { $('lmsg').textContent = T().noWebGPU; return; }
-  const { manifest, files } = await loadAsset();
+  const { manifest, files, light } = await loadAsset();
   man = manifest;
   $('lmsg').textContent = T().preparing;
   try { rnd = await FurRenderer.create(adapter, man, files, $('cv')); }
   catch (e) { $('lmsg').textContent = e.code === 'tooBig' ? T().tooBig(e.need, e.have) : String(e.message || e); return; }
   rnd.onLost = () => { $('loading').style.display = 'flex'; $('lmsg').textContent = T().deviceLost; };
+  rnd.initLight(light);
   st.params = { ...man.guides.params, ...man.presets.presets[st.preset] };
   rnd.setDynParams(st.params, st.flags);
   rnd.skin = { ...st.skin };
@@ -442,7 +482,7 @@ async function main() {
   applyLang();
   const m = C.MOTIONS.find((x) => x.id === (qs.get('motion') || st.motion)) || C.MOTIONS[0];
   st.motion = m.id; loadMotion(m); buildMotions();
-  sizeCanvas(); resetCamera();
+  sizeCanvas(); resetCamera(); st.yaw0 = orbit.yaw;
   $('loading').style.display = 'none';
   requestAnimationFrame(loop);
   window.fur = { rnd, st, orbit, compareTips, bench, setTool, tch, setDirty: () => { dirty = true; } };     // for testing from the console
@@ -498,7 +538,7 @@ function wire() {
     tch.hover = { x: e.clientX, y: e.clientY };
     // with a tool, a press on the body touches the fur; elsewhere it orbits as usual
     const hit = hitNow(150);
-    if (st.tool && e.button === 0 && !e.shiftKey) {
+    if (st.tool === 'stroke' && e.button === 0 && !e.shiftKey) {
       drag = null;
       if (hit) { tch.pressing = true; tch.lastW = null; tch.speed = 0; tch.lastAct = performance.now(); updateCursor(); dirty = true; return; }
       if (rnd.readDepth) { tch.pendingDown = { x: e.clientX, y: e.clientY }; requestHit(); return; }   // decided on the read-back
@@ -508,7 +548,7 @@ function wire() {
   });
   cv.addEventListener('pointermove', (e) => {
     tch.hover = { x: e.clientX, y: e.clientY };
-    if (st.tool) { updateCursor(); if (!tch.pressing) requestHit(); }
+    if (st.tool === 'stroke') { updateCursor(); if (!tch.pressing) requestHit(); }
     if (tch.pressing) { tch.lastAct = performance.now(); dirty = true; }
     if (!drag) return;
     const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
@@ -582,6 +622,7 @@ function wire() {
   $('skin').checked = st.skin.on;
   $('skin').onchange = () => { st.skin.on = $('skin').checked; applySkin(); };
   $('repair').onchange = () => { rnd.applyRepair($('repair').checked); dirty = true; };
+  $('envturn').oninput = () => { st.turn = +$('envturn').value; $('envturn_v').textContent = `${st.turn}°`; dirty = true; };
   $('follow').onchange = () => { st.follow = $('follow').checked; dirty = true; };
   $('quality').onchange = () => { st.quality = $('quality').value; st.level = 0; dirty = true; };
   window.addEventListener('resize', () => { dirty = true; if (st.toolPanel) buildTools(); });
@@ -616,7 +657,7 @@ function frame(now, force = false) {
   const spinning = orbit.step();
   if (tch.wantDepth) requestHit();
   // the fur keeps moving while it is touched and for a few seconds after (the motion may be paused)
-  const live = !!st.tool && st.dyn && (tch.pressing || now - tch.lastAct < C.TOOL_GAIN.settle * 1000);
+  const live = st.tool === 'stroke' && st.dyn && (tch.pressing || now - tch.lastAct < C.TOOL_GAIN.settle * 1000);
   const changed = dirty || spinning || pickReq || rnd.goal !== null || rnd.pendingReset || live;
   if (!force && (!(st.playing || changed) || now - lastDraw < 1000 / 61)) return;
   const dt = Math.min(0.1, (now - last) / 1000); last = now; fpsT += dt;
@@ -645,9 +686,10 @@ function frame(now, force = false) {
     }
   }
   const camFn = (f) => orbit.pose(st.follow ? rnd.followOffset(f) : [0, 0, 0]);
-  const fur = { ...C.VIEWS.fur, body: st.body === 'fur' ? 1 : st.body === 'plain' ? 3 : 0, size: 1, lod: lvl.dens };
+  const colourOf = (mesh) => (mesh ? C.VIEWS.fur.colour : C.VIEWS.other.colour), mesh = st.look === 'mesh' && !!rnd.lt;
+  const fur = { ...C.VIEWS.fur, colour: colourOf(mesh), body: st.body === 'fur' ? 1 : st.body === 'plain' ? 3 : 0, size: 1, lod: lvl.dens };
   const other = (id) => (id === 'gauss' ? { ...C.VIEWS.gauss, colour: st.gcolour, style: st.gstyle, size: st.gsize, lod: st.gdens }
-    : id === 'kernels' ? { ...C.VIEWS.kernels, size: 1, lod: 1 } : fur);
+    : id === 'kernels' ? { ...C.VIEWS.kernels, size: 1, lod: 1 } : id === 'other' ? { ...fur, colour: colourOf(!mesh) } : fur);
   const sides = st.compare ? [{ ...fur, x0: 0, x1: st.split * W }, { ...other(st.view), x0: st.split * W, x1: W }]
     : [{ ...other(st.view), x0: 0, x1: W }];
   const pick = pickReq; pickReq = null;
@@ -658,7 +700,11 @@ function frame(now, force = false) {
     if (!st.playing) { tch.holdAcc += dt * (st.slow ? 0.25 : 1) * man.guides.fps; hold = Math.min(4, Math.floor(tch.holdAcc)); tch.holdAcc -= hold; }
   } else tch.holdAcc = 0;
   rnd.setTouch(touchUniform(1 / (man.guides.fps * man.guides.substeps)));
-  const depthAt = st.tool && tch.hover ? canvasPx(tch.hover) : null;
+  if (rnd.lt) {
+    const e = rnd.lt.envs[st.env];                  // the map stands so that its brightest patch comes from e.side at first
+    rnd.setEnv(st.env, st.yaw0 + (e.side + st.turn) * Math.PI / 180 + 2 * Math.PI * e.u);
+  }
+  const depthAt = st.tool === 'stroke' && tch.hover ? canvasPx(tch.hover) : null;
   rnd.render({ target, dynOn: st.dyn, shOn: st.shOn, camFn, fy: 1.5 * H, dist: orbit.dist, sides, pick, hold, depthAt,
     selected: st.selected, solo: st.solo, highlight: true, bgTop: C.BG.top, bgBot: C.BG.bottom, vignette: C.BG.vignette,
     bodyRgb: hexToRgba8(st.bodyHex) });
@@ -695,7 +741,7 @@ async function bench(n = 60, infra, play = false) {
   const med = (key) => { const v = rows.map((r) => r[key]).sort((a, b) => a - b); return +v[v.length >> 1].toFixed(3); };
   return { path: rnd.infra ? 'v24' : 'v23', play, frames: rows.length, W: rnd.W, H: rnd.H, drawn: rnd.drawn,
     wall: +walls[walls.length >> 1].toFixed(3),
-    body: med('body'), strands: med('strands'), sort: med('sort'), splat: med('splat'), total: med('total') };
+    light: med('light'), body: med('body'), strands: med('strands'), sort: med('sort'), splat: med('splat'), total: med('total') };
 }
 
 // compare the browser dynamics with an H100 run (debug_ref/), e.g. fur.compareTips('debug_ref/tips_mocap_gallop_turn.npy', [10, 30])
