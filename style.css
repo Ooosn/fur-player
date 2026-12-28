@@ -356,6 +356,9 @@ body:has(#adv.open) .res { transform: translateX(-100px); }           /* beside 
 @media (max-width: 1190px) {                 /* the player bar reaches the statistics: they sit above it */
   .leftstack { bottom: 66px; }
 }
+@media (min-width: 1001px) and (max-width: 1100px) {      /* between the brand and the motions, not in the window's middle */
+  .views { left: calc(50% - 22px); }
+}
 @media (max-width: 1000px) {                 /* the views move under the brand */
   .views { top: 76px; }
   .hint { top: 114px; }
