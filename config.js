@@ -148,6 +148,9 @@ export const BODY_SWATCHES = [
   { hex: '#c9a79a', zh: '肤色', en: 'Skin' },
 ];
 
+// pixels drawn, as a share of the window's width and height (a quarter, a half, all of them); apart from the quality in Advanced
+export const RESOLUTIONS = [{ id: 'low', zh: '低', en: 'Low', scale: 0.5 }, { id: 'mid', zh: '中', en: 'Medium', short: { en: 'Med' }, scale: 0.71 }, { id: 'high', zh: '高', en: 'High', scale: 1 }];
+
 // interaction tool on the left (the author, 11-25): stroking the fur, with its own settings. The hair dryer of v18 was
 // dropped by the author the same day (it looked no different from stroking).
 // Slider values are kept per tool; strength 1 = TOOL_GAIN below.
@@ -204,7 +207,7 @@ export const TEXT = {
     legendKernels: '细层核：从锚点到当前尖端。颜色 = 尖端离开静止位置的距离 / 核的长度',
     legendRest: '静止', legendFull: '≥ 1',
     secDyn: '毛发动力学', preset: '预设', collide: '身体碰撞', floor: '不低于静止高度', reset: '从静止重新开始',
-    secRender: '画面', under: '身体颜色（毛下面）', pickColour: '自选颜色', sh: '随视角变化的颜色', quality: '画质', auto: '自动', fps: '帧率',
+    secRender: '画面', under: '身体颜色（毛下面）', pickColour: '自选颜色', sh: '随视角变化的颜色', quality: '画质', resolution: '分辨率', auto: '自动', fps: '帧率',
     secGauss: '高斯视图', solo: '只看这根毛', unselect: '取消选中',
     follow: '镜头跟随', qHigh: '高', qMed: '中', qLow: '低',
     repair: '修补没拍到的部分（背中线、脚底）',
@@ -233,7 +236,7 @@ export const TEXT = {
     legendKernels: 'Fine kernels: anchor to current tip. Colour = tip offset from rest / kernel length',
     legendRest: 'rest', legendFull: '≥ 1',
     secDyn: 'Fur dynamics', preset: 'Preset', collide: 'Body collision', floor: 'Not below rest height', reset: 'Restart from rest',
-    secRender: 'Picture', under: 'Body colour (under the fur)', pickColour: 'Pick a colour', sh: 'View-dependent colour', quality: 'Quality', auto: 'Auto', fps: 'Frame rate',
+    secRender: 'Picture', under: 'Body colour (under the fur)', pickColour: 'Pick a colour', sh: 'View-dependent colour', quality: 'Quality', resolution: 'Resolution', auto: 'Auto', fps: 'Frame rate',
     secGauss: 'Gaussian view', solo: 'Only this strand', unselect: 'Clear selection',
     follow: 'Camera follows', qHigh: 'High', qMed: 'Medium', qLow: 'Low',
     repair: 'Repair unseen fur (back midline, paw soles)',

@@ -5,7 +5,8 @@ import * as S2 from './shaders_infra.js?v=48';
 import * as SL from './shaders_light.js?v=63';
 import { Grass } from './grass.js?v=65';
 import { rebuild } from './dyn.js?v=23';
-import { looseSkin, SKIN_DEFAULT } from './skin.js?v=23';
+import { SKIN_DEFAULT } from './skin.js?v=24';
+import { prepareClip } from './clip.js?v=1';
 import { buildFree } from './free.js?v=24';
 
 export const HOLD = 45;                  // rest frames after a clip, the fur settles (motion_run.py --extra-rest-frames 45)
@@ -392,64 +393,41 @@ export class FurRenderer {
   // Free motion (free.js): the clips chained in random order into one long clip, no rest frames after it.
   // spec: { seconds, fade, clips: [{ clip, w }] }; fresh = false reuses the last sequence (e.g. after a skin change)
   loadFree(spec, fresh = true) {
-    if (fresh || !this.freeSeq) {
-      const clips = spec.clips.map((c) => {
-        const info = this.man.clips.find((x) => x.name === c.clip);
-        return { name: c.clip, rec: new Float32Array(this.files[`motion_${c.clip}`]), F: info.frames, S: info.substeps, w: c.w, rest: info.rest_from_frame };
-      });
-      this.freeSeq = buildFree(clips, this.rig, this.man.guides.fps, spec.seconds, spec.fade);
-    }
+    if (fresh || !this.freeSeq) this.freeSeq = buildFree(this.freeClips(spec), this.rig, this.man.guides.fps, spec.seconds, spec.fade);
     const s = this.freeSeq;
     return this.installClip('free', s.F, s.S, s.rec, 0);
   }
-  installClip(name, F, Sx, rec, hold) {
-    const info = { name, frames: F, substeps: Sx }, J = 39;
-    const jm = new Float32Array(F * Sx * J * 12);
-    for (let i = 0; i < F * Sx * J; i++) {
-      const b = i * 8, x = rec[b], y = rec[b + 1], z = rec[b + 2], w = rec[b + 3], o = i * 12;
-      jm[o] = 1 - 2 * (y * y + z * z); jm[o + 1] = 2 * (x * y - z * w); jm[o + 2] = 2 * (x * z + y * w); jm[o + 3] = rec[b + 4];
-      jm[o + 4] = 2 * (x * y + z * w); jm[o + 5] = 1 - 2 * (x * x + z * z); jm[o + 6] = 2 * (y * z - x * w); jm[o + 7] = rec[b + 5];
-      jm[o + 8] = 2 * (x * z - y * w); jm[o + 9] = 2 * (y * z + x * w); jm[o + 10] = 1 - 2 * (x * x + y * y); jm[o + 11] = rec[b + 6];
+  freeClips(spec) {
+    return spec.clips.map((c) => {
+      const info = this.man.clips.find((x) => x.name === c.clip);
+      return { name: c.clip, rec: new Float32Array(this.files[`motion_${c.clip}`]), F: info.frames, S: info.substeps, w: c.w, rest: info.rest_from_frame };
+    });
+  }
+  // a new free motion computed beside the page (half a second of work), which goes on moving meanwhile; true when it has
+  // been put in place, false when another clip was chosen before that
+  async loadFreeSoon(spec) {
+    const ask = this.asked = {};
+    if (!this.freeWork) {
+      this.freeWork = new Worker(new URL('./clipwork.js?v=1', import.meta.url), { type: 'module' });
+      this.freeWork.postMessage({ clips: this.freeClips(spec), rig: this.rig, fps: this.man.guides.fps, spec });
     }
-    // per frame: centre of all joints and heading (pelvis -> chest) for the shadow; middle of pelvis and chest for the
-    // camera (the centre of all joints swings with the legs, head and tail at the stride rate: the camera shook)
-    const rig = this.rig;
-    const cen = new Float32Array(F * 3), head = new Float32Array(F * 2), core = new Float32Array(F * 3);
-    for (let fr = 0; fr < F; fr++) {
-      const base = ((fr * Sx + Sx - 1) * J) * 12;
-      let cx = 0, cy = 0, cz = 0; const P = [];
-      for (let j = 0; j < J; j++) {
-        const o = base + j * 12, q = rig[j];
-        const px = jm[o] * q[0] + jm[o + 1] * q[1] + jm[o + 2] * q[2] + jm[o + 3];
-        const py = jm[o + 4] * q[0] + jm[o + 5] * q[1] + jm[o + 6] * q[2] + jm[o + 7];
-        const pz = jm[o + 8] * q[0] + jm[o + 9] * q[1] + jm[o + 10] * q[2] + jm[o + 11];
-        cx += px; cy += py; cz += pz; P.push([px, py, pz]);
-      }
-      cen[3 * fr] = cx / J; cen[3 * fr + 1] = cy / J; cen[3 * fr + 2] = cz / J;
-      for (let d = 0; d < 3; d++) core[3 * fr + d] = 0.5 * (P[5][d] + P[8][d]);
-      const hx = P[8][0] - P[5][0], hy = P[8][1] - P[5][1], hn = Math.hypot(hx, hy) || 1;
-      head[2 * fr] = hx / hn; head[2 * fr + 1] = hy / hn;
-    }
-    const smooth = (a, dim, sig) => {               // Gaussian smoothing along the frames
-      const out = new Float32Array(a.length), rad = Math.ceil(3 * sig);
-      for (let fr = 0; fr < F; fr++) for (let d = 0; d < dim; d++) {
-        let s = 0, ws = 0;
-        for (let k = -rad; k <= rad; k++) { const t = Math.min(F - 1, Math.max(0, fr + k)); const w = Math.exp(-0.5 * k * k / (sig * sig)); s += w * a[t * dim + d]; ws += w; }
-        out[fr * dim + d] = s / ws;
-      }
-      return out;
-    };
-    // loose skin of the trunk (skin.js) after the camera and shadow tracks, which keep following the bones
-    const sk = this.skin || SKIN_DEFAULT;
-    const skinStats = sk.on && sk.amount > 0 ? looseSkin(jm, F, Sx, rig, this.man.guides.fps, sk) : null;
+    const w = this.freeWork, id = this.askId = (this.askId || 0) + 1;
+    const r = await new Promise((ok, no) => {
+      w.addEventListener('message', function got({ data }) { if (data.id === id) { w.removeEventListener('message', got); ok(data); } });
+      w.addEventListener('error', no, { once: true }); w.postMessage({ id, skin: this.skin || SKIN_DEFAULT });
+    });
+    if (this.asked !== ask) return false;
+    this.freeSeq = r.seq; this.installClip('free', r.seq.F, r.seq.S, r.seq.rec, 0, r.ready); return true;
+  }
+  installClip(name, F, Sx, rec, hold, ready) {
+    const info = { name, frames: F, substeps: Sx }, J = 39, rig = this.rig;
+    const { jm, cen, head, track, skinStats } = ready || prepareClip(rec, F, Sx, rig, this.man.guides.fps, this.skin || SKIN_DEFAULT);
+    this.asked = null;
     if (this.clip) { this.clip.bJoints.destroy(); this.clip.bDyn.destroy(); }
     const bJoints = this.empty(jm.byteLength + J * 48);                  // one spare pose at the end: the picture's (poseAt)
     this.device.queue.writeBuffer(bJoints, 0, jm);
     const bDyn = this.empty((F * Sx + 2) * DSTRIDE, this.BU.UNIFORM);
-    const c = this.clip = { name, info, F, S: Sx, hold, jm, bJoints, bDyn, cen: smooth(cen, 3, 5), head: smooth(head, 2, 5), skinStats };
-    const trackXY = smooth(core, 3, 12), trackZ = smooth(core, 3, 24);       // 0.4 s horizontally, 0.8 s vertically
-    c.track = new Float32Array(F * 3);
-    for (let fr = 0; fr < F; fr++) { c.track[3 * fr] = trackXY[3 * fr]; c.track[3 * fr + 1] = trackXY[3 * fr + 1]; c.track[3 * fr + 2] = trackZ[3 * fr + 2]; }
+    const c = this.clip = { name, info, F, S: Sx, hold, jm, bJoints, bDyn, cen, head, track, skinStats };
     const restCen = [0, 0, 0];
     for (const q of rig) { restCen[0] += q[0] / rig.length; restCen[1] += q[1] / rig.length; restCen[2] += q[2] / rig.length; }
     c.restCen = restCen;

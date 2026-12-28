@@ -1,8 +1,9 @@
 // Page logic: loading, interface, camera, interaction tools, frame loop. GPU work is in renderer.js, names and defaults
 // in config.js.
-import { FurRenderer } from './renderer.js?v=65';
+import { FurRenderer } from './renderer.js?v=67';
 import { Orbit, sub, norm, add, scl } from './camera.js?v=23';
-import * as C from './config.js?v=46';
+import * as C from './config.js?v=48';
+import { segment } from './ui.js?v=5';
 import { SKIN_DEFAULT } from './skin.js?v=23';
 
 const $ = (id) => document.getElementById(id);
@@ -10,7 +11,7 @@ const qs = new URLSearchParams(location.search);
 // the time goes with the number of Gaussians, hardly with the resolution. merge: neighbours along a hair become one up to
 // this many px (at 1000 px height); dens: share of the hairs drawn, each 1 / dens as wide. 0 = everything; auto starts at 1
 // thin: grass blades stand this much farther apart, and are wider
-const QUALITY = [{ res: 1, dens: 1 }, { res: 1, dens: 1, merge: 4 }, { res: 1, dens: 1, merge: 7, thin: 1.15 }, { res: 1, dens: 0.5, merge: 7, thin: 1.35 }, { res: 0.8, dens: 0.3, merge: 8, thin: 1.6 }];
+const QUALITY = [{ dens: 1 }, { dens: 1, merge: 4 }, { dens: 1, merge: 7, thin: 1.15 }, { dens: 0.5, merge: 7, thin: 1.35 }, { dens: 0.3, merge: 8, thin: 1.6 }];
 
 const st = {
   lang: qs.get('lang') || C.DEFAULT_LANG,
@@ -18,7 +19,7 @@ const st = {
   playing: qs.get('play') !== '0', slow: false, dyn: true,
   gsize: C.GAUSS.size, gdens: C.GAUSS.density, gcolour: C.GAUSS.colour, gstyle: C.GAUSS.style,
   selected: 0xffffffff, solo: false, pickInfo: null, selInfo: null,
-  body: qs.get('body') || C.DEFAULT_BODY, bodyHex: C.BODY_SWATCHES[0].hex, shOn: true, follow: true, quality: qs.get('quality') || 'auto', level: 1, stats: true,
+  body: qs.get('body') || C.DEFAULT_BODY, bodyHex: C.BODY_SWATCHES[0].hex, shOn: true, follow: true, quality: qs.get('quality') || 'auto', res: C.RESOLUTIONS.some((r) => r.id === qs.get('res')) ? qs.get('res') : 'high', level: 1, stats: true,
   preset: C.DEFAULT_PRESET, params: null, flags: { collide: true, floor: true },
   skin: { ...SKIN_DEFAULT, on: qs.get('skin') !== '0' },
   // interaction tools (left rail): the active tool, whether its settings are open, the slider values of each tool
@@ -90,13 +91,7 @@ function buildAbout() {                  // citation, licences, controls (config
 // body colour under the fur: from the fur (baked per face), one plain colour (swatches or picker), or none
 const hexToRgba8 = (h) => { const v = parseInt(h.slice(1), 16); return (((v >> 16) & 255) | (((v >> 8) & 255) << 8) | ((v & 255) << 16) | (255 << 24)) >>> 0; };
 function buildBodyUI() {
-  const seg = $('bodyseg'); seg.innerHTML = '';
-  for (const m of C.BODY_MODES) {
-    const b = document.createElement('button'); b.textContent = m[st.lang];
-    if (m.id === st.body) b.className = 'on';
-    b.onclick = () => { st.body = m.id; buildBodyUI(); dirty = true; };
-    seg.appendChild(b);
-  }
+  segment($('bodyseg'), C.BODY_MODES.map((m) => ({ id: m.id, label: m[st.lang] })), st.body, (id) => { st.body = id; buildBodyUI(); dirty = true; });
   const sw = $('swatches'); sw.innerHTML = '';
   sw.classList.toggle('show', st.body === 'plain');
   let preset = false;
@@ -123,18 +118,8 @@ function setStrandMode(m) {
   buildStrandUI(); dirty = true;
 }
 function buildStrandUI() {
-  const fill = (host, short) => {
-    if (!host) return;
-    host.innerHTML = '';
-    for (const m of C.STRAND_MODES) {
-      const b = document.createElement('button');
-      b.textContent = short ? m.short[st.lang] : m[st.lang]; b.title = m[st.lang];
-      if (m.id === st.strandMode) b.className = 'on';
-      b.disabled = !!st.strandErr && m.id !== 0;
-      b.onclick = () => setStrandMode(m.id);
-      host.appendChild(b);
-    }
-  };
+  const fill = (host, short) => segment(host, C.STRAND_MODES.map((m) => ({ id: m.id, label: short ? m.short[st.lang] : m[st.lang], title: m[st.lang],
+    disabled: !!st.strandErr && m.id !== 0 })), st.strandMode, setStrandMode);
   fill($('strandseg'), false); fill($('tpstrandseg'), true);         // full names in the drawer, short in the panel
   const cur = C.STRAND_MODES.find((m) => m.id === st.strandMode) || C.STRAND_MODES[0];
   $('strandnote').textContent = cur.note[st.lang]; $('tpstrandnote').textContent = cur.note[st.lang];
@@ -175,34 +160,19 @@ function fillStats() {
   $('stK').textContent = n(man.guides.count, t.uKernels);
 }
 function buildMotions() {
-  const host = $('motions'); host.innerHTML = '';
-  for (const m of C.MOTIONS) {
-    const b = document.createElement('button'); b.textContent = m[st.lang]; b.title = `${m[st.lang]} (${m.key})`;
-    if (m.id === st.motion) b.className = 'on';
-    b.onclick = () => selectMotion(m.id); host.appendChild(b);
-  }
+  segment($('motions'), C.MOTIONS.map((m) => ({ id: m.id, label: m[st.lang], title: `${m[st.lang]} (${m.key})` })), st.motion, selectMotion, { again: true });
 }
 function buildViews() {
-  const host = $('viewseg'); host.innerHTML = '';
-  for (const [id, v] of Object.entries(C.VIEWS)) {
-    if (id === 'other') continue;
-    const b = document.createElement('button'); b.textContent = v[st.lang];
-    if (id === (st.view === 'other' ? 'fur' : st.view)) b.className = 'on';
-    b.onclick = () => selectView(id); host.appendChild(b);
-  }
+  segment($('viewseg'), Object.entries(C.VIEWS).filter(([id]) => id !== 'other').map(([id, v]) => ({ id, label: v[st.lang] })), st.view === 'other' ? 'fur' : st.view, selectView);
   buildLooks();
   $('compare').classList.toggle('on', st.compare);
   const look = (same) => C.LOOKS.find((l) => (l.id === st.look) === same)[st.lang];
   $('tagL').textContent = look(true); $('tagR').textContent = st.view === 'other' ? look(false) : C.VIEWS[st.view][st.lang];
 }
 function buildPresets() {
-  const host = $('presetseg'); host.innerHTML = '';
-  for (const p of C.PRESETS) {
-    const b = document.createElement('button'); b.textContent = p[st.lang];
-    if (p.id === st.preset) b.className = 'on';
-    b.onclick = () => { st.preset = p.id; st.params = { wind: C.WIND, ...man.guides.params, ...man.presets.presets[p.id] }; applyParams(true); buildPresets(); buildSliders(); };
-    host.appendChild(b);
-  }
+  segment($('presetseg'), C.PRESETS.map((p) => ({ id: p.id, label: p[st.lang] })), st.preset, (id) => {
+    st.preset = id; st.params = { wind: C.WIND, ...man.guides.params, ...man.presets.presets[id] }; applyParams(true); buildPresets(); buildSliders();
+  });
 }
 function buildSliders() {
   const host = $('sliders'); host.innerHTML = '';
@@ -221,12 +191,14 @@ function buildGaussSelects() {
   fill($('gcolour'), C.GAUSS_COLOURS, st.gcolour); fill($('gstyle'), C.GAUSS_STYLES, st.gstyle);
   $('gsize').value = st.gsize; $('gdens').value = st.gdens; $('gdens_v').textContent = `${Math.round(st.gdens * 100)}%`;
 }
-function buildQuality() {
-  const t = T(), el = $('quality');
-  const items = [['auto', t.auto], ['0', t.qHigh], ['2', t.qMed], ['4', t.qLow]];
-  el.innerHTML = ''; for (const [v, n] of items) { const o = document.createElement('option'); o.value = v; o.textContent = n; el.appendChild(o); }
-  el.value = st.quality;
+function buildQuality() {                 // how much of the fur is drawn; the resolution is chosen apart from it (buildLooks)
+  const t = T();
+  segment($('qualityseg'), [['auto', t.auto], ['4', t.qLow], ['2', t.qMed], ['0', t.qHigh]].map(([id, label]) => ({ id, label })), st.quality, (id) => {
+    st.quality = id; buildQuality(); afresh();
+  });
 }
+// automatic quality starts anew
+function afresh() { st.level = 1; slow = quick = retryAt = 0; retryGap = 5000; dirty = true; }
 // ------------------------------------------------------------------------------------------------ interaction tools
 const GEAR = '<svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>';
 // the tool's glyph in the text colour: a line-drawn open hand with two motion marks (a hand over strands, as in the
@@ -237,20 +209,20 @@ const TOOL_ICONS = {
     + 'M18.6 12V8.4a1.6 1.6 0 0 1 3.2 0v5.4a7.6 7.6 0 0 1-7.6 7.6h-1.4a6.6 6.6 0 0 1-5-2.3l-3.6-4.3a1.6 1.6 0 0 1 2.4-2.1l2 2.1V12.2"/></svg>',
 };
 function buildTools() {
-  const host = $('toollist'); host.innerHTML = '';
-  for (const t of C.TOOLS) {
-    const b = document.createElement('div');
-    b.className = 'tool' + (st.tool === t.id ? ' on' : ''); b.setAttribute('role', 'button'); b.tabIndex = 0;
-    b.title = `${t[st.lang]} (${t.key.toUpperCase()})${st.tool === t.id ? ' · ' + T().toolOff : ''}`;
-    b.innerHTML = `${TOOL_ICONS[t.id] || `<img src="${t.icon}" alt="">`}<span class="tname">${t[st.lang]}</span><kbd>${t.key.toUpperCase()}</kbd>`;
-    const g = document.createElement('button');
-    g.className = 'gear' + (st.tool === t.id && st.toolPanel ? ' open' : ''); g.title = T().settings; g.innerHTML = GEAR;
-    g.onclick = (e) => { e.stopPropagation(); st.toolPanel = !st.toolPanel; buildTools(); };
-    b.appendChild(g);
-    b.onclick = () => setTool(t.id);
-    b.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setTool(t.id); } };
-    host.appendChild(b);
-  }
+  const host = $('toollist');
+  C.TOOLS.forEach((t, i) => {
+    let b = host.children[i];
+    if (!b) {
+      b = host.appendChild(document.createElement('div')); b.className = 'tool'; b.setAttribute('role', 'button'); b.tabIndex = 0;
+      b.innerHTML = `${TOOL_ICONS[t.id] || `<img src="${t.icon}" alt="">`}<span class="tname"></span><kbd>${t.key.toUpperCase()}</kbd><button class="gear">${GEAR}</button>`;
+      b.querySelector('.gear').onclick = (e) => { e.stopPropagation(); st.toolPanel = !st.toolPanel; buildTools(); };
+      b.onclick = () => setTool(t.id);
+      b.onkeydown = (e) => { if (e.target === b && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); setTool(t.id); } };
+    }
+    const on = st.tool === t.id, g = b.querySelector('.gear');
+    b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); b.title = `${t[st.lang]} (${t.key.toUpperCase()})${on ? ' · ' + T().toolOff : ''}`; b.querySelector('.tname').textContent = t[st.lang];
+    g.classList.toggle('open', on && st.toolPanel); g.title = T().settings; g.tabIndex = on ? 0 : -1;
+  });
   // the settings panel of the active tool, beside its button
   const t = C.TOOLS.find((x) => x.id === st.tool);
   const pan = $('toolpanel');
@@ -274,24 +246,13 @@ function buildTools() {
   hint.textContent = t ? t.hint[st.lang] : ''; hint.classList.toggle('show', !!t);
   $('cv').classList.toggle('grab', !st.tool);
 }
+const narrow = matchMedia('(max-width: 760px)'); narrow.addEventListener('change', () => { if (rnd) buildLooks(); });
 function buildLooks() {                 // what the fur shows; the environment and the texture belong to the mesh's look
-  const seg = (host, list, now, pick) => {
-    host.innerHTML = '';
-    for (const s of list) {
-      const b = document.createElement('button'); b.textContent = s[st.lang];
-      if (s.id === now) b.className = 'on';
-      b.onclick = () => pick(s.id); host.appendChild(b);
-    }
-  };
-  seg($('lookseg'), C.LOOKS, !st.compare && st.view !== 'fur' ? null : st.look, selectLook);
-  seg($('skinseg'), C.SKINS, st.skinName, (id) => { st.skinName = id; rnd.setSkin(id); buildLooks(); dirty = true; });
-  const host = $('envs'); host.innerHTML = '';
-  for (const e of C.ENVS) {
-    const b = document.createElement('button'); b.style.backgroundImage = `url(light/thumb_${e.id}.jpg)`;
-    b.appendChild(document.createElement('span')).textContent = e[st.lang];
-    if (e.id === st.env) b.className = 'on';
-    b.onclick = () => { st.env = e.id; buildLooks(); dirty = true; }; host.appendChild(b);
-  }
+  const list = (L) => L.map((x) => ({ id: x.id, label: x[st.lang] }));
+  segment($('resseg'), C.RESOLUTIONS.map((r) => ({ id: r.id, label: (narrow.matches && r.short?.[st.lang]) || r[st.lang] })), st.res, (id) => { st.res = id; buildLooks(); afresh(); });
+  segment($('lookseg'), list(C.LOOKS), !st.compare && st.view !== 'fur' ? null : st.look, selectLook);
+  segment($('skinseg'), list(C.SKINS), st.skinName, (id) => { st.skinName = id; rnd.setSkin(id); buildLooks(); dirty = true; });
+  segment($('envs'), C.ENVS.map((e) => ({ id: e.id, label: e[st.lang], picture: `light/thumb_${e.id}.jpg` })), st.env, (id) => { st.env = id; buildLooks(); dirty = true; }, { kind: 'ring' });
   $('envturn').value = st.turn; $('envturn_v').textContent = `${st.turn}°`;
   const lit = st.look === 'mesh' ? st.view === 'fur' || st.compare : st.compare && st.view === 'other';
   $('envpanel').style.display = lit ? 'block' : 'none';
@@ -428,7 +389,9 @@ let man, rnd, orbit, dirty = true, acc = 0, pickReq = null, drag = null;
 function loadMotion(m, fresh = true) { if (m.free) rnd.loadFree(C.FREE, fresh); else rnd.loadClip(m.clip); }
 function selectMotion(id) {
   st.motion = id; const m = C.MOTIONS.find((x) => x.id === id);
-  loadMotion(m); acc = 0; st.playing = true; buildMotions(); updatePanels(); dirty = true;
+  const go = () => { acc = 0; st.playing = true; updatePanels(); dirty = true; };
+  buildMotions();
+  if (m.free) rnd.loadFreeSoon(C.FREE).then((ok) => ok && go(), () => { loadMotion(m); go(); }); else { loadMotion(m); go(); }
 }
 function selectView(id) {
   st.view = id === 'fur' && st.compare ? 'other' : id;
@@ -459,7 +422,7 @@ function resetCamera() {
 }
 function sizeCanvas() {
   const lvl = QUALITY[st.quality === 'auto' ? st.level : +st.quality];
-  const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * lvl.res;
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * C.RESOLUTIONS.find((r) => r.id === st.res).scale;
   const cv = $('cv');
   rnd.resize(Math.max(64, Math.round(cv.clientWidth * dpr)), Math.max(64, Math.round(cv.clientHeight * dpr)));
   return lvl;
@@ -635,7 +598,6 @@ function wire() {
   $('repair').onchange = () => { rnd.applyRepair($('repair').checked); dirty = true; };
   $('envturn').oninput = () => { st.turn = +$('envturn').value; $('envturn_v').textContent = `${st.turn}°`; dirty = true; };
   $('follow').onchange = () => { st.follow = $('follow').checked; dirty = true; };
-  $('quality').onchange = () => { st.quality = $('quality').value; st.level = 1; slow = quick = retryAt = 0; retryGap = 5000; dirty = true; };
   window.addEventListener('resize', () => { dirty = true; if (st.toolPanel) buildTools(); });
   $('tpclose').onclick = () => { st.toolPanel = false; buildTools(); };
   window.addEventListener('keydown', (e) => {

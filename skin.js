@@ -50,24 +50,21 @@ export function looseSkin(jm, F, S, rig, fps, p) {
     stats[s] = mx * 180 / Math.PI;
   });
   // A_j <- A_j T(g theta): R' = R Rt, t' = R (pv - Rt pv) + t
-  for (let t = 0; t < T; t++) {
-    SEGMENTS.forEach((s, i) => {
-      const th0 = theta[t * SEGMENTS.length + i];
-      if (th0 === 0) return;
-      for (const [j, g] of CARRIERS[s]) {
-        const th = g * th0, c = Math.cos(th), si = Math.sin(th), C1 = 1 - c;
-        const Rt = [c + a[0] * a[0] * C1, a[0] * a[1] * C1 - a[2] * si, a[0] * a[2] * C1 + a[1] * si,
-                    a[1] * a[0] * C1 + a[2] * si, c + a[1] * a[1] * C1, a[1] * a[2] * C1 - a[0] * si,
-                    a[2] * a[0] * C1 - a[1] * si, a[2] * a[1] * C1 + a[0] * si, c + a[2] * a[2] * C1];
-        const tt = [0, 1, 2].map((r) => pv[r] - (Rt[3 * r] * pv[0] + Rt[3 * r + 1] * pv[1] + Rt[3 * r + 2] * pv[2]));
-        const o = (t * J + j) * 12;
-        const M = Array.from(jm.subarray(o, o + 12));
-        for (let r = 0; r < 3; r++) {
-          for (let cc = 0; cc < 3; cc++) jm[o + 4 * r + cc] = M[4 * r] * Rt[cc] + M[4 * r + 1] * Rt[3 + cc] + M[4 * r + 2] * Rt[6 + cc];
-          jm[o + 4 * r + 3] = M[4 * r] * tt[0] + M[4 * r + 1] * tt[1] + M[4 * r + 2] * tt[2] + M[4 * r + 3];
-        }
-      }
-    });
+  // (plain numbers, no small arrays: the long free motion has 300,000 of these, and the page must not stall under a sliding button)
+  const parts = SEGMENTS.flatMap((s, i) => CARRIERS[s].map(([j, g]) => [i, j, g])), [a0, a1, a2] = a, [p0, p1, p2] = pv, N = SEGMENTS.length;
+  for (const [i, j, g] of parts) for (let t = 0; t < T; t++) {
+    const th0 = theta[t * N + i];
+    if (th0 === 0) continue;
+    const th = g * th0, c = Math.cos(th), si = Math.sin(th), C1 = 1 - c;
+    const r0 = c + a0 * a0 * C1, r1 = a0 * a1 * C1 - a2 * si, r2 = a0 * a2 * C1 + a1 * si;
+    const r3 = a1 * a0 * C1 + a2 * si, r4 = c + a1 * a1 * C1, r5 = a1 * a2 * C1 - a0 * si;
+    const r6 = a2 * a0 * C1 - a1 * si, r7 = a2 * a1 * C1 + a0 * si, r8 = c + a2 * a2 * C1;
+    const t0 = p0 - (r0 * p0 + r1 * p1 + r2 * p2), t1 = p1 - (r3 * p0 + r4 * p1 + r5 * p2), t2 = p2 - (r6 * p0 + r7 * p1 + r8 * p2);
+    for (let o = (t * J + j) * 12, e = o + 12; o < e; o += 4) {
+      const x = jm[o], y = jm[o + 1], z = jm[o + 2];
+      jm[o] = x * r0 + y * r3 + z * r6; jm[o + 1] = x * r1 + y * r4 + z * r7; jm[o + 2] = x * r2 + y * r5 + z * r8;
+      jm[o + 3] = x * t0 + y * t1 + z * t2 + jm[o + 3];
+    }
   }
   return stats;
 }
