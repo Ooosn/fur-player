@@ -75,7 +75,12 @@ fn noise(p: vec2<f32>) -> f32 {
   return mix(mix(dice(i), dice(i + vec2<i32>(1, 0)), u.x), mix(dice(i + vec2<i32>(0, 1)), dice(i + vec2<i32>(1, 1)), u.x), u.y) - 0.5;
 }
 // how far the drawn grass reaches: 1 near the camera, 0 where the photograph takes over (t: metres from the camera)
-fn near_(t: f32) -> f32 { return 1.0 - smoothstep(4.5, 11.0, t); }
+fn near_(t: f32) -> f32 { let k = 1.0 - smoothstep(2.5, 19.0, t); return k * k * (3.0 - 2.0 * k) * 0.35 + 0.65 * k; }
+// what grows at p: x high (+) and low (-) patches, y clover, z worn spots, w flowers
+fn meadow(p: vec2<f32>) -> vec4<f32> {
+  return vec4<f32>(noise(p / 1.3 + 17.0) + 0.5 * noise(p / 0.43 + 5.0), smoothstep(0.05, 0.22, noise(p / 0.66 + 41.0) + 0.45 * noise(p / 0.16 + 9.0)),
+    smoothstep(0.22, 0.40, noise(p / 0.55 + 83.0) + 0.40 * noise(p / 0.11 + 61.0)), smoothstep(-0.02, 0.30, noise(p / 1.1 + 140.0) + 0.3 * noise(p / 0.3 + 11.0)));
+}
 // share of the sun (x) and of the sky (y) that reaches the ground at p
 fn ground_light(p: vec3<f32>, taps: i32) -> vec2<f32> {
   let q = (L.view * vec4<f32>(p, 1.0)).xyz;
@@ -390,7 +395,12 @@ fn fs(@builtin(position) at: vec4<f32>) -> FOut {
       size *= 0.36;
     }
     c *= exp(L.turn.w * g * smoothstep(0.015, 0.09, -d.z));
-    if (L.sh[0].w > 0.0) { c *= mix(1.0, 0.40 * exp(0.9 * noise(p.xy / 0.05) + 1.2 * noise(p.xy / 0.013)), near_(t)); }        // the soil between the blades (grass.js)
+    if (L.sh[0].w > 0.0) {                                            // the soil under the meadow (grass.js): crumbs, moss, lighter where it is worn
+      let fine = clamp(0.009 / wide - 0.3, 0.0, 1.0); let worn = meadow(p.xy).z; let light = around(vec3<f32>(0.0, 0.0, 1.0)) + L.key.rgb * max(L.dir.z, 0.15);
+      let crumb = noise(p.xy / 0.021) + fine * (0.9 * noise(p.xy / 0.0083 + 3.0) + 0.7 * noise(p.xy / 0.0037 + 8.0));
+      var soil = mix(vec3<f32>(0.085, 0.060, 0.038), vec3<f32>(0.050, 0.070, 0.024), smoothstep(-0.05, 0.25, noise(p.xy / 0.09 + 5.0))) * exp(1.1 * crumb) * light * (0.42 + 0.50 * worn);
+      c = mix(c, soil, near_(t) * (0.80 + 0.15 * worn));
+    }
     let shade = ground_light(p, 32);
     c *= (1.0 - L.key.w * (1.0 - shade.x)) * (1.0 - (1.0 - L.key.w) * (1.0 - shade.y));
   }

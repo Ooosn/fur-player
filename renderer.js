@@ -2,8 +2,8 @@
 // regions, each with its own view: fur render, Gaussians or kernels). No DOM here.
 import * as S from './shaders.js?v=48';
 import * as S2 from './shaders_infra.js?v=48';
-import * as SL from './shaders_light.js?v=49';
-import { Grass } from './grass.js?v=54';
+import * as SL from './shaders_light.js?v=63';
+import { Grass } from './grass.js?v=65';
 import { rebuild } from './dyn.js?v=23';
 import { looseSkin, SKIN_DEFAULT } from './skin.js?v=23';
 import { buildFree } from './free.js?v=24';
@@ -688,7 +688,7 @@ export class FurRenderer {
         const skinned = litSide && sd.body === 1;
         rp.setPipeline(skinned ? this.lt.pBody : this.pBody); rp.setBindGroup(0, skinned ? this.lt.bgBody[i] : c.bgBody[i]); rp.draw(this.bodyF.length);
         rp.end();
-        if (tall) this.grass.encode(enc, i, view, sx, sw, tall, o.cam.pos, o.thin || 1, timed && i === 0 ? { timestampWrites: { querySet: this.ts.qs, endOfPassWriteIndex: 1 } } : {});
+        if (tall) this.grass.encode(enc, i, view, sx, sw, tall, o.cam, o.thin || 1, timed && i === 0 ? { timestampWrites: { querySet: this.ts.qs, endOfPassWriteIndex: 1 } } : {}, o.hand, o.sec || 0);
       }
       if (sd.fur) {
         enc.clearBuffer(this.bScratch, 0, S.NBINS * 4);

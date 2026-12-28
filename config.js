@@ -153,7 +153,7 @@ export const BODY_SWATCHES = [
 // Slider values are kept per tool; strength 1 = TOOL_GAIN below.
 export const TOOLS = [
   { id: 'stroke', icon: 'assets/tool_stroke.png', key: 'h', zh: '抚摸', en: 'Stroke',
-    hint: { zh: '在毛上按住拖动来抚摸；拖动背景旋转视角', en: 'Press and drag over the coat to stroke it; drag the background to orbit' },
+    hint: { zh: '在毛上按住拖动来抚摸；在草上移动会拨开草；拖动背景旋转视角', en: 'Press and drag over the coat to stroke it; move over the grass to brush it; drag the background to orbit' },
     sliders: [
       { key: 'size', zh: '手掌大小', en: 'Hand size', unit: ' cm', min: 3, max: 14, step: 0.5, value: 7 },
       { key: 'force', zh: '力度', en: 'Strength', unit: '', min: 0.1, max: 2, step: 0.05, value: 1.1 },

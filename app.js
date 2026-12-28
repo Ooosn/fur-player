@@ -1,8 +1,8 @@
 // Page logic: loading, interface, camera, interaction tools, frame loop. GPU work is in renderer.js, names and defaults
 // in config.js.
-import { FurRenderer } from './renderer.js?v=56';
+import { FurRenderer } from './renderer.js?v=65';
 import { Orbit, sub, norm, add, scl } from './camera.js?v=23';
-import * as C from './config.js?v=45';
+import * as C from './config.js?v=46';
 import { SKIN_DEFAULT } from './skin.js?v=23';
 
 const $ = (id) => document.getElementById(id);
@@ -31,7 +31,7 @@ const st = {
 };
 // pointer state of the tools: hover (client px), hit = body point under the pointer (read back from the body depth),
 // the hand's direction and speed on the body, time of the last touch, time of the gusts
-const tch = { hover: null, hit: null, pressing: false, dir: [1, 0, 0], speed: 0, lastW: null, lastT: 0, lastAct: -1e9, time: 0, holdAcc: 0, lastZ: 0 };
+const tch = { hover: null, hit: null, pressing: false, dir: [1, 0, 0], speed: 0, lastW: null, lastT: 0, lastAct: -1e9, lastGrass: -1e9, grass: null, time: 0, holdAcc: 0, lastZ: 0 };
 if (st.compare && st.view === 'fur') st.view = 'other';
 const T = () => C.TEXT[st.lang];
 
@@ -326,11 +326,11 @@ function updateCursor() {
   $('cv').classList.toggle('tooling', !!(st.tool === 'stroke' && h && (hit || tch.pressing)));
   if (st.tool !== 'stroke' || !h) return;
   const cv = $('cv');
-  const z = hit ? hit.z : (tch.lastZ || orbit.dist);
+  const z = hit ? hit.z : tch.grass ? tch.grass[3] : (tch.lastZ || orbit.dist);
   const rpx = Math.max(6, toolRadius() * 1.5 * cv.clientHeight / z);      // fy = 1.5 H (render), here in CSS px
   br.style.transform = `translate(${h.x}px, ${h.y}px)`;
   const ring = br.firstElementChild; ring.style.width = ring.style.height = `${2 * rpx}px`;
-  br.classList.toggle('down', tch.pressing && !!hit); br.classList.toggle('miss', !hit);
+  br.classList.toggle('down', tch.pressing && !!hit); br.classList.toggle('miss', !hit && !tch.grass);
 }
 // the touch uniform of this frame (renderer.setTouch); subH = length of one dynamics substep (s)
 function touchUniform(subH) {
@@ -352,6 +352,14 @@ function hitNow(maxAge) {
   if (performance.now() - h.t < maxAge) return h;
   if (!st.playing && tch.hover && h.at && h.at.x === tch.hover.x && h.at.y === tch.hover.y && h.view === viewKey()) return h;
   return null;
+}
+// the hand of the Stroke tool on the grass: where the pointer meets the ground, unless it is on the dog or turns the camera
+function handOnGrass(cam) {
+  const e = st.look === 'mesh' && rnd.lt && rnd.lt.envs[st.env];
+  if (st.tool !== 'stroke' || !tch.hover || tch.hit || tch.pressing || drag || !e || !e.blade) return null;
+  const [px, py] = canvasPx(tch.hover), a = (px - rnd.W / 2) / (1.5 * rnd.H), b = (py - rnd.H / 2) / (1.5 * rnd.H);
+  const d = cam.f.map((v, i) => v + a * cam.x[i] + b * cam.y[i]), t = (rnd.groundZ + 0.5 * e.blade - cam.pos[2]) / d[2];
+  return t > 0 && t < 6 ? [cam.pos[0] + t * d[0], cam.pos[1] + t * d[1], toolRadius(), t] : null;
 }
 // canvas pixel of a client point
 function canvasPx(h) {
@@ -551,7 +559,7 @@ function wire() {
   });
   cv.addEventListener('pointermove', (e) => {
     tch.hover = { x: e.clientX, y: e.clientY };
-    if (st.tool === 'stroke') { updateCursor(); if (!tch.pressing) requestHit(); }
+    if (st.tool === 'stroke') { updateCursor(); if (!tch.pressing) { requestHit(); tch.lastGrass = performance.now(); } }
     if (tch.pressing) { tch.lastAct = performance.now(); dirty = true; }
     if (!drag) return;
     const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
@@ -666,7 +674,7 @@ function frame(now, force = false) {
   if (tch.wantDepth) requestHit();
   // the fur keeps moving while it is touched and for a few seconds after (the motion may be paused)
   const live = st.tool === 'stroke' && st.dyn && (tch.pressing || now - tch.lastAct < C.TOOL_GAIN.settle * 1000);
-  const changed = dirty || spinning || pickReq || rnd.goal !== null || rnd.pendingReset || live;
+  const changed = dirty || spinning || pickReq || rnd.goal !== null || rnd.pendingReset || live || now - tch.lastGrass < 4000;      // the grass takes up to 3.5 s to rise
   if (!force && !(st.playing || changed)) { idle = true; return; }
   if (!force && now - lastDraw < (every - 0.5) * tick) return;
   if (idle) { last = now - tick; idle = false; behind = 0; }            // nothing moved until now: start with one refresh
@@ -714,14 +722,14 @@ function frame(now, force = false) {
     tch.time += acc;
     if (!st.playing) { tch.holdAcc += acc * rate * S; hold = Math.min(4 * S, Math.floor(tch.holdAcc)); tch.holdAcc -= hold; }
   } else tch.holdAcc = 0;
-  acc = 0;
+  const sec = now - tch.lastGrass < 4000 ? acc : 0; acc = 0; tch.grass = handOnGrass(camFn(target));
   rnd.setTouch(touchUniform(1 / (man.guides.fps * man.guides.substeps)));
   if (rnd.lt) {
     const e = rnd.lt.envs[st.env];                  // the map stands so that its brightest patch comes from e.side at first
     rnd.setEnv(st.env, st.yaw0 + (e.side + st.turn) * Math.PI / 180 + 2 * Math.PI * e.u);
   }
   const depthAt = st.tool === 'stroke' && tch.hover ? canvasPx(tch.hover) : null;
-  rnd.render({ target, thin: lvl.thin, dynOn: st.dyn, shOn: st.shOn, camFn, fy: 1.5 * H, dist: orbit.dist, sides, pick, hold, depthAt,
+  rnd.render({ target, thin: lvl.thin, hand: tch.grass, sec, dynOn: st.dyn, shOn: st.shOn, camFn, fy: 1.5 * H, dist: orbit.dist, sides, pick, hold, depthAt,
     selected: st.selected, solo: st.solo, highlight: true, bgTop: C.BG.top, bgBot: C.BG.bottom, vignette: C.BG.vignette,
     bodyRgb: hexToRgba8(st.bodyHex) });
   const u = rnd.frame / Math.max(1, rnd.total - 1);
