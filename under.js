@@ -5,9 +5,9 @@
 // and at the outline (STRANDS_LIT, STRANDS_OUTER); what lies below the undercoat is not drawn.
 import { BODY, GSTATE } from './shaders.js?v=56';
 import { RECC_WORDS, SPLAT2 } from './shaders_infra.js?v=56';
-import * as SL from './shaders_light.js?v=104';
-import { SAMPLES, OUTLINE, SPLAT as SPLAT_GRASS } from './grass.js?v=112';
-import { Hairs } from './strands.js?v=55';
+import * as SL from './shaders_light.js?v=105';
+import { SAMPLES, OUTLINE, SPLAT as SPLAT_GRASS } from './grass.js?v=113';
+import { Hairs } from './strands.js?v=56';
 
 const head = BODY.slice(0, BODY.indexOf('fn skinned')).replace('@group(0) @binding(5) var<storage, read> brgb: array<u32>;', /* wgsl */`@group(0) @binding(5) var<storage, read> corner: array<u32>;
 @group(0) @binding(6) var<storage, read> bn: array<u32>;
@@ -98,17 +98,15 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
   for (var i = -2; i <= 2; i++) { let q = (L.view * vec4<f32>(v.p + 0.006 * n + 0.012 * f32(i) * dirw, 1.0)).xyz; light += 0.2 * reach(textureSampleLevel(lightmap, smooth_, q.xy, 0.0), q.z); }
   let open = openness(v.p, 0.0); let inner = exp(-1.3 * (1.0 - h.a));
   let vw = normalize(F.cam.xyz - v.p);
-  // seen from the side one looks into the coat, not on its lit tips
-  let into = 0.65 + 0.35 * smoothstep(0.0, 0.5, dot(n, vw));
   air = v.air;
-  let lit = into * furlight(lin3(c.rgb), n, dirw, vw, inner, open, (c.a * 255.0 - 144.0) / 60.0, light, 0.0);
+  let lit = furlight(trained_(c.rgb), n, dirw, vw, inner, open, (c.a * 255.0 - 144.0) / 60.0, light, 0.0);
   let on = v.air + sunon() * max((dot(n, L.dir.xyz) + 0.35) / 1.35, 0.0) * light;
-  return vec4<f32>(shown(eyes_on(lit, c.rgb, v, n, (on + fill(on, L.sh[3].w)) * L.sh[3].w)), 1.0);
+  return vec4<f32>(shown(eyes_on(lit, c.rgb, v, n, (on + fill(on, L.sh[2].w)) * L.sh[2].w)), 1.0);
 }
 `;
-// without the texture: the trained colours; its eyes are in them
+// without the texture the eyes are in the trained colours
 const EYE = 'textureSampleLevel(eyes, smooth_, at, 0.0).rgb'; if (!LIT.includes(EYE)) throw new Error('undercoat: the eyes');
-const LIT_OWN = [[`lin3(${EYE})`, 'trained_(own)'], [/ let at = vec2<f32>\(dot\(L\.eye.*/, ''], ['furlight(lin3(c.rgb)', 'furlight(trained_(c.rgb)'], ['let lit = into *', 'let lit ='], ['* L.sh[3].w)), 1.0)', '* L.sh[2].w)), 1.0)']]
+const LIT_OWN = [[`lin3(${EYE})`, 'trained_(own)'], [/ let at = vec2<f32>\(dot\(L\.eye.*/, '']]
   .reduce((t, [a, b]) => { const u = t.replace(a, b); if (u === t) throw new Error('undercoat: ' + a); return u; }, LIT);
 // the hairs' splats sink softly into the undercoat
 const sinking = (t) => {

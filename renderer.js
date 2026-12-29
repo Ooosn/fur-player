@@ -2,10 +2,10 @@
 // regions, each with its own view: fur render, Gaussians or kernels). No DOM here.
 import * as S from './shaders.js?v=56';
 import * as S2 from './shaders_infra.js?v=56';
-import * as SL from './shaders_light.js?v=104';
-import { Grass } from './grass.js?v=112';
-import { Under } from './under.js?v=73';
-import { Short } from './short.js?v=16';
+import * as SL from './shaders_light.js?v=105';
+import { Grass } from './grass.js?v=113';
+import { Under } from './under.js?v=74';
+import { Short } from './short.js?v=17';
 import { rebuild } from './dyn.js?v=24';
 import { SKIN_DEFAULT } from './skin.js?v=24';
 import { prepareClip } from './clip.js?v=2';
@@ -96,9 +96,7 @@ export class FurRenderer {
     this.ctx = canvas.getContext('webgpu');
     // the hairs' thin layers add up in 16-bit floats; rounded to 8 bits after every layer, grey fur sticks at one flat grey
     this.shown = navigator.gpu.getPreferredCanvasFormat(); this.format = this.exact ? 'rgba16float' : this.shown;
-    this.ctx.configure({ device, format: this.shown, alphaMode: 'opaque',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | (this.debug ? GPUTextureUsage.COPY_SRC : 0) });
-    this.canvas = canvas;
+    this.canvas = canvas; this.W = canvas.width; this.H = canvas.height; this.takeCanvas();
     const BU = GPUBufferUsage;
     this.BU = BU;
     const mk = (data, usage = BU.STORAGE) => {
@@ -191,6 +189,12 @@ export class FurRenderer {
     this.gpuMs = 0; this.gpuBusy = false; this.pickBusy = false; this.selBusy = false;
     this.onPick = null; this.onSel = null;
     device.lost.then((info) => { if (this.onLost) this.onLost(info); });
+  }
+
+  // the page's canvas shows this animal (again)
+  takeCanvas() {
+    this.ctx.configure({ device: this.device, format: this.shown, alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | (this.debug ? GPUTextureUsage.COPY_SRC : 0) });
+    if (this.canvas.width !== this.W || this.canvas.height !== this.H) { this.canvas.width = this.W; this.canvas.height = this.H; }
   }
 
   // switch the colour repair on or off (CPU arrays, then one upload of the two buffers)
@@ -300,7 +304,7 @@ export class FurRenderer {
       half: tex([LM, LM], 'rgba16float', both), map: tex([LM, LM], 'rgba16float', both),
       u: this.empty(SL.LIGHT_BYTES, this.BU.UNIFORM), buf: new ArrayBuffer(SL.LIGHT_BYTES),
       sampler: dev.createSampler({ magFilter: 'linear', minFilter: 'linear' }), round: dev.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat' }),
-      skin: f.info.textures[0], dir: [0, 0, 1], turn: 0, gloss: 1, level: {}, lift: [1, 1], least: 0.45, floor: 0.65, face: 0.27, hard: 0.6, glint: 0.6, deep: 0.6, lay: 0.6, tufts: 1.5 };
+      skin: f.info.textures[0], dir: [0, 0, 1], turn: 0, gloss: 1, level: {}, lift: 1, least: 0.45, floor: 0.65, face: 0.27, hard: 0.6, glint: 0.6, deep: 0.6, lay: 0.6, tufts: 1.5 };
     this.lt.envs = Object.fromEntries(f.info.envs.map((e, i) => {
       const g = tex([64, 32], 'rgba16float', TU.TEXTURE_BINDING | TU.COPY_DST);
       dev.queue.writeTexture({ texture: g }, f.env, { offset: i * 16384, bytesPerRow: 512 }, [64, 32]);
@@ -382,7 +386,7 @@ export class FurRenderer {
     const air = E.sh.map((v, i) => v.map((x, k) => x + (1 - L.hard) * E.key[k] * wide[i]));
     // its mean strength on the animal: the map's own is taken out, the wanted one (config.js; White = 1) put in (0.2: the sun's hard part, half of it in shadow)
     const all = [0, 1, 2].map((k) => 0.282095 * air[0][k] + 0.2 * L.hard * E.key[k]), mean = lum(all);
-    f[43] = (L.level[L.env] ?? 1) * L.lift[0] / mean; f[47] = (L.level[L.env] ?? 1) * L.lift[1] / mean;
+    f[43] = (L.level[L.env] ?? 1) * L.lift / mean;
     // the darkest side (of all that face the horizon) gets at least L.least of the mean: as much of the light as that takes is spread evenly
     let low = mean;
     for (let k = 0; k < 24; k++) { const Y = at(Math.cos(k * Math.PI / 12), Math.sin(k * Math.PI / 12), 0); low = Math.min(low, lum([0, 1, 2].map((i) => Y.reduce((t, v, q) => t + v * air[q][i], 0)))); }

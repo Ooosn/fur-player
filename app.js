@@ -1,8 +1,8 @@
 // Page logic: loading, interface, camera, interaction tools, frame loop. GPU work is in renderer.js, names and defaults
 // in config.js.
-import { FurRenderer } from './renderer.js?v=149';
+import { FurRenderer } from './renderer.js?v=151';
 import { Orbit, sub, norm, add, scl } from './camera.js?v=23';
-import * as C from './config.js?v=60';
+import * as C from './config.js?v=61';
 import { segment } from './ui.js?v=5';
 import { SKIN_DEFAULT } from './skin.js?v=24';
 
@@ -257,9 +257,11 @@ function buildTools() {
 // The environment that lights the fur, or 'white'. Each look keeps its own; two looks side by side share the light of the
 // chosen one, so that they differ only in the texture (if that is white: the other's own).
 const lookOf = (same) => C.LOOKS.find((l) => (l.id === st.look) === same), envNow = () => (st.env[st.look] !== 'white' || !(st.compare && st.view === 'other') ? st.env[st.look] : st.env[lookOf(false).id]);
-// The animals: pictures with a ring round the one on screen. One that is chosen fetches its files first (about 250 MB; the browser keeps them, so
-// a second visit is quick); the animal on screen stays until then. Choosing that one again stops the download.
+// The animals: pictures with a ring round the one on screen. One that is chosen fetches its files first (about 250 MB); the animal on screen stays
+// until then. Choosing that one again stops the download. The last KEEP animals stay on the graphics card, ready to be shown at once; a phone has room for one.
+const KEEP = matchMedia('(pointer: coarse)').matches ? 1 : 5, kept = new Map();      // dir -> renderer, the one shown last at the end
 let coming = null, changing = false;
+function release(r) { kept.delete(r.dir); r.onLost = null; r.freeWork?.terminate(); r.device.destroy(); }
 function buildPets() {
   $('pets').style.display = C.PETS.length > 1 ? '' : 'none';
   segment($('pets'), C.PETS.map((p) => ({ id: p.id, label: p[st.lang], picture: p.picture })), pet.id, (id) => { choosePet(C.PETS.find((p) => p.id === id)); buildPets(); }, { kind: 'ring' });
@@ -272,6 +274,7 @@ function buildPets() {
 async function choosePet(p) {
   if (changing || coming?.pet === p) return;
   coming?.stop.abort(); coming = null; if (p === pet) return;
+  if (kept.has(p.dir)) { await change(p); buildPets(); return; }
   const c = coming = { pet: p, got: 0, stop: new AbortController() }; p.failed = false;
   try {
     const asset = await loadAsset(p, (got, total) => { if (coming === c) { c.got = Math.min(1, got / total); buildPets(); } }, c.stop.signal);
@@ -279,15 +282,20 @@ async function choosePet(p) {
   } catch (e) { if (coming === c) { console.error(e); p.failed = true; setTimeout(() => { p.failed = false; buildPets(); }, 5000); } }
   if (coming === c) coming = null; buildPets();
 }
-// the next animal in the place of the one on screen, on a graphics device of its own: the old one is given back first, so there is room on a phone
+// the next animal in the place of the one on screen, on a graphics device of its own; those not shown for longest give back theirs first
 async function change(p, asset) {
   const cv = $('cv'), old = rnd, still = document.createElement('canvas');
   frame(performance.now(), true); still.id = 'still'; still.width = cv.width; still.height = cv.height; still.getContext('2d').drawImage(cv, 0, 0); cv.after(still);
   changing = true; document.body.inert = true;
   await new Promise((r) => setTimeout(r, 30));                               // the page shows 100 % before the work below holds it up
   try {
-    old.onLost = null; old.freeWork?.terminate(); await old.device.queue.onSubmittedWorkDone(); old.device.destroy();
-    await show(await navigator.gpu.requestAdapter(), asset); pet = p;
+    await old.device.queue.onSubmittedWorkDone(); old.onLost = () => kept.delete(old.dir);
+    const make = async () => show(await navigator.gpu.requestAdapter(), asset);
+    if (!asset) await show(null, kept.get(p.dir)); else {
+      for (const r of [...kept.values()].slice(0, Math.max(0, kept.size + 1 - KEEP))) release(r);
+      await make().catch(async (e) => { if (!kept.size) throw e; [...kept.values()].forEach(release); await make(); });      // no room: alone on the card
+    }
+    pet = p;
     const u = new URL(location.href); u.searchParams.set('pet', p.id); history.replaceState(null, '', u);
     frame(performance.now(), true); await rnd.device.queue.onSubmittedWorkDone();
   } catch (e) { complain(e); }
@@ -473,7 +481,7 @@ function resetCamera() {
 // the undercoat's files (8 MB), fetched when it is first wanted
 async function loadUnder() {
   const r = rnd, dir = r.dir; if (r.underAsked || !r.lt) return; r.underAsked = true;
-  const get = async (n) => (await fetch(`${dir}light/${n}?v=32`)).blob(), bmp = async (n) => createImageBitmap(await get(`under_${n}.webp`), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const get = async (n) => (await fetch(`${dir}light/${n}?v=33`)).blob(), bmp = async (n) => createImageBitmap(await get(`under_${n}.webp`), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
   const names = ['hair', 'trained', ...Object.keys(r.lt.skins)], [shape, ...maps] = await Promise.all([get('under.bin').then((b) => b.arrayBuffer()), ...names.map(bmp)]);
   if (r !== rnd) return;                                      // another animal by now
   r.initUnder({ shape, ...Object.fromEntries(names.map((n, i) => [n, maps[i]])) }); dirty = true;
@@ -507,14 +515,15 @@ async function main() {
   window.fur = { get rnd() { return rnd; }, st, orbit, compareTips, bench, setTool, tch, setDirty: () => { dirty = true; } };     // for testing from the console
 }
 function complain(e) { console.error(e); $('loading').style.display = 'flex'; $('lmsg').textContent = e.code === 'tooBig' ? T().tooBig(e.need, e.have) : String(e.message || e); }
-// an animal's files onto the graphics card. What is chosen on the page holds for every animal; the view opens at its own best side
-async function show(adapter, { manifest, files, light, dir }) {
+// an animal's files onto the graphics card, or (without an adapter) one that is there already. What is chosen on the page holds for every animal; the view opens at its own best side
+async function show(adapter, a) {
   const preset = () => ({ wind: C.WIND, ...man.guides.params, ...man.presets.presets[st.preset] });
   const was = man && preset(), own = was && Object.fromEntries(Object.entries(st.params).filter(([k, v]) => v !== was[k]));      // sliders that were moved
-  rnd = await FurRenderer.create(adapter, manifest, files, $('cv')); man = manifest; rnd.dir = dir;
+  if (adapter) { const r = await FurRenderer.create(adapter, a.manifest, a.files, $('cv')); r.dir = a.dir; r.initLight(a.light); r.initShort(); rnd = r; } else { rnd = a; rnd.takeCanvas(); }
+  man = rnd.man; kept.delete(rnd.dir); kept.set(rnd.dir, rnd);
   rnd.onLost = () => { $('loading').style.display = 'flex'; $('lmsg').textContent = T().deviceLost; };
-  rnd.initLight(light); rnd.initShort(); if (rnd.lt) rnd.setSkin(st.skinName);
-  if (!$('repair').checked) rnd.applyRepair(false);
+  if (rnd.lt) rnd.setSkin(st.skinName);
+  rnd.applyRepair($('repair').checked);
   $('short').parentElement.style.display = rnd.short ? '' : 'none';
   st.params = { ...preset(), ...own };
   rnd.setDynParams(st.params, st.flags);
@@ -762,7 +771,7 @@ function frame(now, force = false) {
   rnd.setTouch(touchUniform(1 / (man.guides.fps * man.guides.substeps)));
   if (env !== 'white') {
     const e = rnd.lt.envs[env];                  // the map stands so that its brightest patch comes from e.side at first
-    rnd.lt.level[env] = C.ENVS.find((x) => x.id === env).level; rnd.lt.lift = C.LOOKS.map((l) => l.lift);
+    rnd.lt.level[env] = C.ENVS.find((x) => x.id === env).level; rnd.lt.lift = C.LIFT;
     rnd.setEnv(env, st.yaw0 + (e.side + st.turn) * Math.PI / 180 + 2 * Math.PI * e.u);
   }
   const depthAt = st.tool === 'stroke' && tch.hover ? canvasPx(tch.hover) : null;

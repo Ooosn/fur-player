@@ -12,8 +12,8 @@
 //  - The skin hides them, not the raised undercoat (`PUSH`, under.js): a hair cut off where it leaves the undercoat is a loose spike.
 //  - Full-length opaque hairs without Gaussians were tried first: hard, wiry outline, and a third more flicker.
 import { FRAME_STRUCT } from './shaders.js?v=56';
-import * as SL from './shaders_light.js?v=104';
-import { SAMPLES, HAIR } from './grass.js?v=112';
+import * as SL from './shaders_light.js?v=105';
+import { SAMPLES, HAIR } from './grass.js?v=113';
 
 const POINTS = 5, MAX = 320000, VERTS = 2 * POINTS - 1;
 const MINPX = '1.3', CUT = '0.75', CALM = '0.6';      // width at least (px); where they end (part of the length); how far a hair's colour goes to its neighbours'
@@ -54,7 +54,7 @@ const PLACE = s + /* wgsl */`
   let wide = max(max(max(1.5 * ink[0] - 0.5 * ink[1], ink[1]), max(ink[2], ink[3])), 1e-6);
   pts[n] = vec4<f32>(wide, thick, bitcast<f32>((hash32(r ^ 0x51ed270bu) >> 8u) | 0x3f800000u), 0.0);
   way[SEG] = way[SEG - 1u];
-  if (!lit || ours) {      // Gaussians let several hairs through at once, an opaque hair shows alone: its colour as a whole goes most of the way to the coat's around it, else the coat is salt and pepper
+  {      // Gaussians let several hairs through at once, an opaque hair shows alone: its colour as a whole goes most of the way to the coat's around it, else the coat is salt and pepper
     let hd = textureLoad(hairs, vec2<u32>(r & 1023u, r >> 10u), 0).x; let size = vec2<f32>(textureDimensions(trained));
     let coat_ = textureLoad(trained, min(vec2<u32>(vec2<f32>(f32(hd & 0xffffu), f32(hd >> 16u)) / 65535.0 * size), vec2<u32>(size) - 1u), 0).rgb;
     let go = ${CALM} * (coat_ - 0.25 * (evened(own[0], sb) + evened(own[1], sb) + evened(own[2], sb) + evened(own[3], sb))); for (var j = 0u; j < SEG; j++) { own[j] = evened(clamp(own[j] + go, vec3<f32>(0.0), vec3<f32>(1.0)), sb); }
@@ -68,7 +68,8 @@ const PLACE = s + /* wgsl */`
       let inner = exp(-1.3 * (1.0 - max(clamp(dot(rtmul(M, m - P), nrest) / tall, 0.0, 1.0), max(0.75 * u, 0.5))));
       let lp = (L.view * vec4<f32>(m, 1.0)).xyz;
       let lm = textureLoad(lightmap, clamp(vec2<i32>(lp.xy * ${SL.LMAP}.0), vec2<i32>(0), vec2<i32>(${SL.LMAP - 1})), 0);
-      col = shown(furlight(select(run_at(u), tufts(trained_(col), sb), ours), nw, rmul(M, rodrigues(kax, bend, along / max(length(along), 1e-9))), vw, inner, open, 0.0, reach(lm, lp.z), 0.0));
+      var light_ = tufts(trained_(col), sb); if (!ours) { light_ = mix(dyed(u, light_), light_, lid); }
+      col = shown(furlight(light_, nw, rmul(M, rodrigues(kax, bend, along / max(length(along), 1e-9))), vw, inner, open, 0.0, reach(lm, lp.z), 0.0));
     }
     pts[${MAX}u + ${POINTS}u * n + j] = vec4<f32>(m, bitcast<f32>(pack4x8unorm(vec4<f32>(col, select(0.5 * (ink[max(j, 1u) - 1u] + ink[min(j, SEG - 1u)]), 1.5 * ink[0] - 0.5 * ink[1], j == 0u) / wide))));
   }

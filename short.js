@@ -4,7 +4,7 @@
 // The three hairs are among those drawn at every quality level: nothing more is simulated for them.
 // Not at the two lowest levels: these have an undercoat of their own (under.js, strands.js).
 import { GSTATE, STRANDS, STRAND_STRIDE } from './shaders.js?v=56';
-import * as SL from './shaders_light.js?v=104';
+import * as SL from './shaders_light.js?v=105';
 
 const LONG = '0.4', WIDE = '0.45', THIN = '0.65';      // length and width against the hairs around them; the least half width drawn (px): a thinner one is drawn fainter
 const cut = (s, a, b) => { const i = s.indexOf(a), j = s.indexOf(b, i); if (i < 0 || j < 0) throw new Error('short: ' + a); return s.slice(i, j); };
@@ -55,7 +55,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let m = P + 0.5 * tip; let u = 0.5 * ${LONG}; var albedo = trained_(col);
     if (!ours) {
       let size = vec2<f32>(textureDimensions(skin));
-      run_from(r, lin3(textureLoad(skin, min(vec2<u32>(vec2<f32>(f32(hd.x & 0xffffu), f32(hd.x >> 16u)) / 65535.0 * size), vec2<u32>(size) - 1u), 0).rgb)); albedo = run_at(u);
+      run_from(r, lin3(textureLoad(skin, min(vec2<u32>(vec2<f32>(f32(hd.x & 0xffffu), f32(hd.x >> 16u)) / 65535.0 * size), vec2<u32>(size) - 1u), 0).rgb)); albedo = dyed(u, albedo);
     }
     air = air_at(hd.w, M);
     let inner = exp(-1.3 * (1.0 - max(clamp(0.5 * dot(rest, nrest) / unpack2x16float(hd.z & 0xffffu).x, 0.0, 1.0), 0.75 * u)));

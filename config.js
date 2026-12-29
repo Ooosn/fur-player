@@ -170,13 +170,14 @@ export const PETS = [
 ];
 // what the fur shows: the colours its Gaussians were trained with, or the texture of the mesh under an environment map
 export const LOOKS = [
-  { id: 'gauss', zh: '高斯外观', en: 'Gaussian look', lit: 10, env: 'white', lift: 0.72 },
-  { id: 'mesh', zh: '贴图（实验）', en: 'Texture (Lab)', lit: 9, env: 'lawn', lift: 1.25 },
+  { id: 'gauss', zh: '高斯外观', en: 'Gaussian look', lit: 10, env: 'white' },
+  { id: 'mesh', zh: '贴图（实验）', en: 'Texture (Lab)', lit: 9, env: 'lawn' },
 ];
 // the environment maps (light/env_ID.png, thumb_ID.jpg; made by tools/envs.py)
 // White: the trained colours as they are; only for the Gaussian look. It counts as an even, mild light: a room by day, strength 1.
-// level: mean strength of an environment's light on the animal against White's. lift (above): what shadows and highlights take
+// level: mean strength of an environment's light on the animal against White's. LIFT: what shadows and highlights take
 // from or add to that mean, measured over the views all round so that the animal's mean brightness follows the level
+export const LIFT = 0.72;
 export const WHITE = { id: 'white', zh: '白色', en: 'White' };
 export const ENVS = [
   { id: 'lawn', zh: '草地', en: 'Meadow', level: 1.1 },

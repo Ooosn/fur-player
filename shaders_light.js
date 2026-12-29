@@ -32,7 +32,7 @@ struct Light {
   look: vec4<f32>,              // gloss of the coat, width of the shadow's edge per metre, height of the animal's middle (m), how fast light dies in the coat (m)
   key: vec4<f32>,               // the map's brightest patch: its light; w: its share of the light on the ground
   turn: vec4<f32>,              // cos and sin of the map's turn, the turn in rounds; w: strength of the ground's grain
-  sh: array<vec4<f32>, 9>,      // the light of the rest of the map (spherical harmonics, irradiance / pi); w of the first: height of the grass (m), 0 = none; of the second: the hairs' colours, 0 the texture's at the root, 1 their own, 2 the texture's with their own light and dark; of the third and fourth: what the light on the trained colours and on the texture is multiplied by, of the eighth: the share of the sun that casts shadows on the animal; of the last: the least light on it (fill) (renderer.js, writeLight)
+  sh: array<vec4<f32>, 9>,      // the light of the rest of the map (spherical harmonics, irradiance / pi); w of the first: height of the grass (m), 0 = none; of the second: the hairs' colours, 0 the texture's at the root, 1 their own, 2 another texture's (dyed); of the third: what the light on the animal is multiplied by, of the eighth: the share of the sun that casts shadows on the animal; of the last: the least light on it (fill) (renderer.js, writeLight)
   eye: array<vec4<f32>, 8>,     // for each eye: its disc (centre at rest, radius) and the photograph's camera (3 rows)
   air: array<vec4<f32>, 9>,     // sh with most of the sun spread into it, for the animal; w of the third: 1 = the texture look shows the trained eyes (tools/eye_source.py)
 };
@@ -97,7 +97,7 @@ fn trained_(c: vec3<f32>) -> vec3<f32> { let l = lin3(c); return select(0.45 - 0
 // The light on a hair (linear): its colour, the skin's normal, its direction, towards the eye, how deep it lies in the coat,
 // how open its root stands, its own chance, the direct light left there and how much it shines at the outline (1).
 // Also the undercoat's (under.js), which has no outline of its own.
-// The trained colours hold the shade inside the coat already, as White shows it: there the light only takes White's place.
+// The trained colours hold the shade inside the coat already, as White shows it: the light only takes White's place. Both looks (see dyed).
 const SEEN = /* wgsl */`
 @group(0) @binding(20) var seen: texture_2d<f32>;
 fn air_at(v: u32, M: mat3x3<f32>) -> vec3<f32> { let i = vec2<u32>(2u * (v & 255u), v >> 8u); return air_(textureLoad(seen, i, 0), textureLoad(seen, i + vec2<u32>(1u, 0u), 0), M); }
@@ -117,13 +117,12 @@ fn furlight(albedo: vec3<f32>, nw: vec3<f32>, dirw: vec3<f32>, vw: vec3<f32>, in
   across = select(nw, across / max(al, 1e-4), al > 0.05);
   let hn = normalize(mix(nw, across, 0.65));
   // air is the light on a patch of skin; each hair of it faces its own way and lies more or less deep behind others: light and dark from hair to hair
-  let ours = F.colour_mode == ${OWN}u;
   let tl = dot(dirw, L.dir.xyz);
-  let own = clamp(facing(hn) / facing(nw), 0.4, 1.8) * mix(1.0, 1.27 * sqrt(max(1.0 - tl * tl, 0.0)), L.sh[6].w) * mix(1.0, 1.3 * inner, select(0.0, L.sh[4].w, ours));
+  let own = clamp(facing(hn) / facing(nw), 0.4, 1.8) * mix(1.0, 1.27 * sqrt(max(1.0 - tl * tl, 0.0)), L.sh[6].w) * mix(1.0, 1.3 * inner, L.sh[4].w);
   let sky = air * own;
   let nl = dot(hn, L.dir.xyz);
-  let sun = max((nl + 0.35) / 1.35, 0.0) * light * select((0.5 + 0.5 * inner) * mix(1.0, open, 0.35), 1.0, ours);
-  var c = albedo * ((sky + fill(sky + sunon() * sun, select(L.sh[3].w, L.sh[2].w, ours))) * select(inner * open, 1.0, ours) + sunon() * sun);
+  let sun = max((nl + 0.35) / 1.35, 0.0) * light;
+  var c = albedo * (sky + fill(sky + sunon() * sun, L.sh[2].w) + sunon() * sun);
   // two highlights along the hair: a white one on its surface, a coloured one from inside it
   let hv = normalize(vw + L.dir.xyz);
   let sparkle = exp(0.9 * chance - 0.4) * clamp(nl * 3.0, 0.0, 1.0) * light;
@@ -137,7 +136,7 @@ fn furlight(albedo: vec3<f32>, nw: vec3<f32>, dirw: vec3<f32>, vw: vec3<f32>, in
   let rim = pow(1.0 - abs(dot(hn, vw)), 3.0);
   c += L.look.x * mirror * open * inner * (0.012 + 0.05 * edge * rim + 0.10 * albedo) * exp(0.5 * chance - 0.12);
   c += L.key.rgb * L.sh[5].w * sparkle * (0.045 * exp(-0.5 * a1 * a1) * (0.1 + grey) + 0.62 * exp(-0.5 * a2 * a2) * albedo);
-  return c * exp(0.05 * chance) * select(L.sh[3].w, L.sh[2].w, ours);
+  return c * exp(0.05 * chance) * L.sh[2].w;
 }
 `;
 // needs F and bodyz (the body's depth on the screen)
@@ -250,24 +249,28 @@ s = must(s, 'fn cull(g0: u32', LIGHT_STRUCT + /* wgsl */`
 @group(0) @binding(17) var round_: sampler;
 @group(0) @binding(19) var coat: texture_2d<f32>;
 ` + OPENNESS + FURLIGHT + /* wgsl */`
-var<private> run: array<vec3<f32>, ${COAT}>;                     // this hair's colours, from the root to the tip
-// a recoloured coat has the texture's colour at the root; how light this hair is among its neighbours comes with it (tools/coat_detail.py)
-fn run_from(r: u32, at_root: vec3<f32>) {
-  let own = (textureLoad(hairs, vec2<u32>(r & 1023u, r >> 10u), 0).z >> 23u) & 0xffu;
-  let root = at_root * select(1.0, exp2((f32(own) - 128.0) / 64.0), own > 0u);
+var<private> run: array<vec3<f32>, ${COAT}>;                     // the texture's colours of this hair, from the root to the tip
+var<private> held: f32;                                         // and how light they are
+fn run_from(r: u32, root: vec3<f32>) {
+  let k3 = vec3<f32>(0.2126, 0.7152, 0.0722); held = dot(root, k3);
   if (L.sh[1].w == 0.0) { for (var k = 0u; k < ${COAT}u; k++) { run[k] = root; } return; }
-  var mean = 0.0;
-  for (var k = 0u; k < ${COAT}u; k++) {
-    run[k] = lin3(textureLoad(coat, vec2<u32>((r & 1023u) * ${COAT}u + k, r >> 10u), 0).rgb); mean += dot(run[k], vec3<f32>(0.2126, 0.7152, 0.0722)) / ${COAT}.0;
-  }
-  if (L.sh[1].w > 1.5) { for (var k = 0u; k < ${COAT}u; k++) { run[k] = root * clamp((dot(run[k], vec3<f32>(0.2126, 0.7152, 0.0722)) + 0.01) / (mean + 0.01), 0.4, 2.0); } }
+  held = 0.0;
+  for (var k = 0u; k < ${COAT}u; k++) { run[k] = lin3(textureLoad(coat, vec2<u32>((r & 1023u) * ${COAT}u + k, r >> 10u), 0).rgb); held += dot(run[k], k3) / ${COAT}.0; }
+  if (L.sh[1].w > 1.5) { for (var k = 0u; k < ${COAT}u; k++) { run[k] = root; } }      // a recoloured coat: the texture's colour at the root
+}
+// The texture look has the texture's colour in the light and dark of the Gaussian look: t is what that one shows here. So both have the same shade in the
+// coat, the same tufts and the same shadows. A recoloured coat gets darker or lighter by as much as the trained colour differs from the first texture's.
+fn dyed(u: f32, t: vec3<f32>) -> vec3<f32> {
+  let k3 = vec3<f32>(0.2126, 0.7152, 0.0722); let y = dot(t, k3);
+  let a = clamp(u * ${COAT}.0 - 0.5, 0.0, ${COAT - 1}.0); let k = u32(a); let c = mix(run[k], run[min(k + 1u, ${COAT - 1}u)], a - f32(k));
+  if (L.sh[1].w > 1.5) { return c * clamp((y + 0.01) / (held + 0.01), 0.25, 2.5); }
+  return (c + 0.004) / (dot(c, k3) + 0.004) * y;
 }
 // The eyes and their lids are too fine for the texture: there the hairs keep their trained colours, fading into the texture's (in a recoloured coat closer to the eye)
 fn lids(q: vec3<f32>) -> f32 {
   let away = min(length(q - L.eye[0].xyz) / L.eye[0].w, length(q - L.eye[4].xyz) / L.eye[4].w);
   return 1.0 - select(smoothstep(1.3, 2.2, away), smoothstep(1.1, 1.6, away), L.sh[1].w > 1.5);
 }
-fn run_at(u: f32) -> vec3<f32> { let t = clamp(u * ${COAT}.0 - 0.5, 0.0, ${COAT - 1}.0); let k = u32(t); return mix(run[k], run[min(k + 1u, ${COAT - 1}u)], t - f32(k)); }
 fn cull(g0: u32`);
 s = must(s, 'if (F.sh_on == 1u) {', `if (F.sh_on == 1u && F.colour_mode != ${LIT}u) {`);      // OWN: for the eyes
 s = must(s, `  var pos = vec3<f32>(0.0);
@@ -305,7 +308,8 @@ s = must(s, '      default: {}\n    }\n    if (F.highlight', /* wgsl */`      ca
         let lp = (L.view * vec4<f32>(m, 1.0)).xyz;
         let lm = textureLoad(lightmap, clamp(vec2<i32>(lp.xy * ${LMAP}.0), vec2<i32>(0), vec2<i32>(${LMAP - 1})), 0);
         let light = reach(lm, lp.z);
-        if (ours) { albedo = tufts(trained_(min(base * (1.0 + sbyte(sdata[sb + 26u], 3u) / 127.0), vec3<f32>(1.0))), sb); } else { albedo = mix(run_at(along), trained_(base), lid); }
+        albedo = tufts(trained_(min(base * (1.0 + sbyte(sdata[sb + 26u], 3u) / 127.0), vec3<f32>(1.0))), sb);
+        if (!ours) { albedo = mix(dyed(along, albedo), albedo, lid); }
         if (oneye) {                                                     // its trained picture, and the map mirrored in it
           let on = air + sunon() * max((dot(nw, L.dir.xyz) + 0.35) / 1.35, 0.0) * light;
           col = shown(trained_(col) * (0.35 + 0.65 * L.sh[2].w * (on + fill(on, L.sh[2].w))) + 0.03 * textureSampleLevel(gloss, round_, mapuv(reflect(-vw, nw)), 0.0).rgb);
@@ -455,8 +459,8 @@ fn fs(v: VOut) -> FOut {
   let q = (L.view * vec4<f32>(v.p, 1.0)).xyz;
   let light = reach(textureSampleLevel(lightmap, smooth_, q.xy, 0.0), q.z);
   let sun = max((dot(n, L.dir.xyz) + 0.35) / 1.35, 0.0) * light;
-  let on = v.air + sunon() * sun; let shade = (on + fill(on, L.sh[3].w)) * L.sh[3].w;
-  var c = lin3(textureSampleLevel(skin, smooth_, v.uv, 0.0).rgb) * shade * 0.6;           // skin between the hairs
+  let on = v.air + sunon() * sun; let shade = (on + fill(on, L.sh[2].w)) * L.sh[2].w;
+  var c = lin3(textureSampleLevel(skin, smooth_, v.uv, 0.0).rgb) * shade;           // skin between the hairs
   for (var i = 0u; i < 2u; i++) {                                                        // the eyes: a photograph on the mesh
     let d = L.eye[4u * i];
     let away = length(v.rest - d.xyz) / d.w;
@@ -479,7 +483,6 @@ let o = must(BODY_LIT, 'var<storage, read> corner: array<u32>;', 'var<storage, r
 o = must(o, '@location(1) uv: vec2<f32>', '@location(1) own: vec3<f32>');
 o = must(o, 'o.uv = vec2<f32>(f32(corner[vi] & 0xffffu), f32(corner[vi] >> 16u)) / 65535.0;', 'let k = brgb[vi / 3u]; o.own = vec3<f32>(f32(k & 255u), f32((k >> 8u) & 255u), f32((k >> 16u) & 255u)) / 255.0;');
 o = must(o, o.slice(o.indexOf('  var c = lin3(textureSampleLevel(skin'), o.indexOf('  var o: FOut;')), '  let c = trained_(v.own) * shade;\n');
-o = must(o, '(on + fill(on, L.sh[3].w)) * L.sh[3].w;', '(on + fill(on, L.sh[2].w)) * L.sh[2].w;');
 export const BODY_OWN = o;
 
 // ------------------------------------------------------------------------------------------------ the environment behind the animal
