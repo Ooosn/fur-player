@@ -1,18 +1,22 @@
 // Everything on the GPU: buffers, pipelines, the guide dynamics, and one frame of drawing (one or two screen
 // regions, each with its own view: fur render, Gaussians or kernels). No DOM here.
-import * as S from './shaders.js?v=48';
-import * as S2 from './shaders_infra.js?v=48';
-import * as SL from './shaders_light.js?v=63';
-import { Grass } from './grass.js?v=65';
-import { rebuild } from './dyn.js?v=23';
+import * as S from './shaders.js?v=56';
+import * as S2 from './shaders_infra.js?v=56';
+import * as SL from './shaders_light.js?v=101';
+import { Grass } from './grass.js?v=109';
+import { Under } from './under.js?v=70';
+import { Short } from './short.js?v=13';
+import { rebuild } from './dyn.js?v=24';
 import { SKIN_DEFAULT } from './skin.js?v=24';
-import { prepareClip } from './clip.js?v=1';
-import { buildFree } from './free.js?v=24';
+import { prepareClip } from './clip.js?v=2';
+import { buildFree } from './free.js?v=25';
 
 export const HOLD = 45;                  // rest frames after a clip, the fur settles (motion_run.py --extra-rest-frames 45)
 const DSTRIDE = 256;                     // dynamic uniform stride
-const FRAME_BYTES = 320;
+const FRAME_BYTES = 336;
 const DEPTH_WIN = 15;                    // body-depth window read back under the pointer (pixels, odd)
+
+const HEAD = [13, 14];
 
 function buildStrandData(man, f) {
   const R = man.counts.roots;
@@ -22,10 +26,10 @@ function buildStrandData(man, f) {
   const gd = new Uint32Array(f.strand_guides);
   const sh = new Uint32Array(f.strand_sh);
   const fr = new Uint32Array(f.strand_frame);
-  const d = new Uint32Array(R * S.STRAND_STRIDE);
+  const d = new Uint32Array(R * S.STRAND_STRIDE), tint = f.tint && new Uint32Array(f.tint);
   for (let r = 0; r < R; r++) {
     const b = r * S.STRAND_STRIDE;
-    d[b] = goff[r]; d[b + 1] = goff[r + 1] - goff[r];
+    d[b] = goff[r]; d[b + 1] = goff[r + 1] - goff[r] | (tint ? tint[r] << 8 : 0);
     d[b + 2] = q[3 * r]; d[b + 3] = q[3 * r + 1]; d[b + 4] = q[3 * r + 2];
     for (let k = 0; k < 6; k++) d[b + 5 + k] = jn[6 * r + k];
     for (let k = 0; k < 12; k++) d[b + 11 + k] = gd[12 * r + k];
@@ -43,6 +47,14 @@ function buildStrandData(man, f) {
     const b = r * S.STRAND_STRIDE;
     df[b + 29] = reach; df[b + 30] = lmax; df[b + 31] = wmax;
   }
+  // the head: hairs that follow its two joints (the skeleton's, the same 39 for every animal), 0..255, less towards the neck
+  const face = new Uint8Array(R);
+  for (let r = 0; r < R; r++) {
+    let s = 0; for (let i = 0; i < 8; i++) if (HEAD.includes((jn[6 * r + (i >> 2)] >>> (8 * (i & 3))) & 255)) s += (jn[6 * r + 2 + (i >> 1)] >>> (16 * (i & 1))) & 0xffff;
+    const t = Math.min(1, Math.max(0, (s / 65535 - 0.3) / 0.6)); face[r] = Math.round(255 * t * t * (3 - 2 * t));
+  }
+  // in the low byte of the widest width (rounded up): every shader has it at hand; so is the lightness around the hair (tint.bin) in that of the longest piece
+  for (let r = 0; r < R; r++) { const b = r * S.STRAND_STRIDE + 31; d[b] = ((d[b] & ~255) + 256 + face[r]) >>> 0; d[b - 1] = ((d[b - 1] & ~255) + 256 + ((tint && tint[r] >>> 24) || 128)) >>> 0; }
   return { d, goff };
 }
 
@@ -73,7 +85,7 @@ export class FurRenderer {
       maxStorageBuffersPerShaderStage: Math.min(lim.maxStorageBuffersPerShaderStage, 10),
       maxComputeWorkgroupsPerDimension: lim.maxComputeWorkgroupsPerDimension } });
     const r = new FurRenderer();
-    r.paths = paths; r.infra = paths.includes('v24'); r.defaults = defaults; r.debug = debug;
+    r.paths = paths; r.infra = paths.includes('v24'); r.defaults = defaults; r.debug = debug; r.exact = q.get('blend') !== '8';
     await r.init(device, man, files, canvas);
     return r;
   }
@@ -82,8 +94,9 @@ export class FurRenderer {
     this.device = device; this.man = man; this.files = files;
     const R = this.R = man.counts.roots, N = this.N = man.counts.gaussians, K = this.K = man.guides.count;
     this.ctx = canvas.getContext('webgpu');
-    this.format = navigator.gpu.getPreferredCanvasFormat();
-    this.ctx.configure({ device, format: this.format, alphaMode: 'opaque',
+    // the hairs' thin layers add up in 16-bit floats; rounded to 8 bits after every layer, grey fur sticks at one flat grey
+    this.shown = navigator.gpu.getPreferredCanvasFormat(); this.format = this.exact ? 'rgba16float' : this.shown;
+    this.ctx.configure({ device, format: this.shown, alphaMode: 'opaque',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | (this.debug ? GPUTextureUsage.COPY_SRC : 0) });
     this.canvas = canvas;
     const BU = GPUBufferUsage;
@@ -96,9 +109,9 @@ export class FurRenderer {
     this.mk = mk; this.empty = empty;
     // static data
     const { d: strandData, goff } = buildStrandData(man, files);
-    this.strandData = strandData; this.goff = goff;
+    this.strandData = strandData; this.goff = goff; this.shortFile = files.short;
     this.gauss = new Uint32Array(files.gauss);
-    // colour repair of fur no training view saw (scripts/repair_unseen_colours.py): applied by default, switchable
+    // colours for the fur no training view saw (tools/fill): applied by default, switchable
     this.repair = null;
     if (files.repair_gauss && files.repair_sh) {
       const pg = new Uint32Array(files.repair_gauss), ps = new Uint32Array(files.repair_sh);
@@ -110,7 +123,7 @@ export class FurRenderer {
         si[k] = ps[5 * k];
         for (let c = 0; c < 4; c++) { sNew[4 * k + c] = ps[5 * k + 1 + c]; sOld[4 * k + c] = strandData[si[k] * S.STRAND_STRIDE + 23 + c]; }
       }
-      this.repair = { gi, gNew, gOld, si, sNew, sOld, on: false };
+      this.repair = { gi, gNew, gOld, si, sNew, sOld, on: false, skin: files.repair_body && new Uint32Array(files.repair_body), skin0: new Uint32Array(files.body_rgb) };
       this.applyRepair(true, false);
     }
     this.bStrand = mk(strandData);
@@ -131,7 +144,7 @@ export class FurRenderer {
     this.bodyV = new Float32Array(files.body_v);
     this.bodyF = new Uint32Array(files.body_f);
     this.bBodyV = mk(this.bodyV); this.bBodyJ = mk(new Uint32Array(files.body_joints));
-    this.bBodyF = mk(this.bodyF); this.bBodyRgb = mk(new Uint32Array(files.body_rgb));
+    this.bBodyF = mk(this.bodyF); this.bBodyRgb = mk(this.repair?.skin || new Uint32Array(files.body_rgb));
     let zmin = Infinity; for (let i = 2; i < this.bodyV.length; i += 3) zmin = Math.min(zmin, this.bodyV[i]);
     this.groundZ = zmin;
     const g = { K, hlen: new Float32Array(K), ca0: new Float32Array(K), sa0: new Float32Array(K) };
@@ -149,9 +162,9 @@ export class FurRenderer {
     this.bScratch = empty((S.NBINS + 64) * 4);
     // GPU time per part of a frame (side 0): body pass, strand pass, sort, splat pass (timestamp-query, if offered)
     if (device.features.has('timestamp-query')) {
-      this.ts = { qs: device.createQuerySet({ type: 'timestamp', count: 10 }), busy: false,
-        res: device.createBuffer({ size: 80, usage: BU.QUERY_RESOLVE | BU.COPY_SRC }),
-        rb: device.createBuffer({ size: 80, usage: BU.MAP_READ | BU.COPY_DST }) };
+      this.ts = { qs: device.createQuerySet({ type: 'timestamp', count: 12 }), busy: false,
+        res: device.createBuffer({ size: 96, usage: BU.QUERY_RESOLVE | BU.COPY_SRC }),
+        rb: device.createBuffer({ size: 96, usage: BU.MAP_READ | BU.COPY_DST }) };
     }
     this.passMs = null;
     this.bBlocks = empty(256 * 4);
@@ -191,6 +204,7 @@ export class FurRenderer {
     if (upload) {
       this.device.queue.writeBuffer(this.bGauss, 0, this.gauss);
       this.device.queue.writeBuffer(this.bStrand, 0, this.strandData);
+      if (rp.skin) this.device.queue.writeBuffer(this.bBodyRgb, 0, on ? rp.skin : rp.skin0);
     }
   }
 
@@ -269,14 +283,24 @@ export class FurRenderer {
     const rows = Math.ceil(this.R / 1024), h = new Uint32Array(1024 * rows * 4); h.set(new Uint32Array(f.hairs));
     const hairs = tex([1024, rows], 'rgba32uint', TU.TEXTURE_BINDING | TU.COPY_DST);
     dev.queue.writeTexture({ texture: hairs }, h, { bytesPerRow: 1024 * 16 }, [1024, rows]);
+    // four colours along every hair, side by side
+    const C4 = SL.COAT, coat = tex([1024 * C4, rows], 'rgba8unorm', TU.TEXTURE_BINDING | TU.COPY_DST);
+    if (f.coat) {
+      const from = new Uint8Array(f.coat), q = new Uint8Array(1024 * C4 * rows * 4);
+      for (let i = 0, n = from.length / 3; i < n; i++) { q[4 * i] = from[3 * i]; q[4 * i + 1] = from[3 * i + 1]; q[4 * i + 2] = from[3 * i + 2]; q[4 * i + 3] = 255; }
+      dev.queue.writeTexture({ texture: coat }, q, { bytesPerRow: 1024 * C4 * 4 }, [1024 * C4, rows]);
+    }
+    // how the light at each body vertex depends on the direction it comes from (tools/bounce.py), two texels a vertex
+    const nv = f.bounce.byteLength / 8, sr = Math.ceil(nv / 256), sq = new Int8Array(2048 * sr), seen = tex([512, sr], 'rgba8snorm', TU.TEXTURE_BINDING | TU.COPY_DST);
+    sq.set(new Int8Array(f.bounce)); dev.queue.writeTexture({ texture: seen }, sq, { bytesPerRow: 2048 }, [512, sr]);
     const both = TU.TEXTURE_BINDING | TU.STORAGE_BINDING;
-    this.lt = { hairs, skins: Object.fromEntries(Object.entries(f.textures).map(([k, b]) => [k, picture(b)])), eyes: picture(f.eyes),
+    this.lt = { seen, hairs, coat, own: !!f.coat, first: f.info.textures[0], skins: Object.fromEntries(Object.entries(f.textures).map(([k, b]) => [k, picture(b)])), eyes: picture(f.eyes),
       corner: this.mk(new Uint32Array(f.body_uv)), bn: this.mk(new Uint32Array(f.body_n)), grid: this.empty(LM * LM * 8),
       z: tex([LM, LM], 'r32float', TU.TEXTURE_BINDING | TU.RENDER_ATTACHMENT), depth: tex([LM, LM], 'depth24plus', TU.RENDER_ATTACHMENT),
       half: tex([LM, LM], 'rgba16float', both), map: tex([LM, LM], 'rgba16float', both),
       u: this.empty(SL.LIGHT_BYTES, this.BU.UNIFORM), buf: new ArrayBuffer(SL.LIGHT_BYTES),
       sampler: dev.createSampler({ magFilter: 'linear', minFilter: 'linear' }), round: dev.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat' }),
-      skin: f.info.textures[0], dir: [0, 0, 1], turn: 0, gloss: 1 };
+      skin: f.info.textures[0], dir: [0, 0, 1], turn: 0, gloss: 1, level: {}, lift: [1, 1], least: 0.45, floor: 0.65, face: 0.27, hard: 0.6, glint: 0.6, deep: 0.6, lay: 0.6, tufts: 1.5 };
     this.lt.envs = Object.fromEntries(f.info.envs.map((e, i) => {
       const g = tex([64, 32], 'rgba16float', TU.TEXTURE_BINDING | TU.COPY_DST);
       dev.queue.writeTexture({ texture: g }, f.env, { offset: i * 16384, bytesPerRow: 512 }, [64, 32]);
@@ -297,6 +321,7 @@ export class FurRenderer {
     L.pStr = cp(SL.STRANDS_LIT, 'strands lit'); L.pCast = cp(SL.CAST, 'light: hairs'); L.pGather = cp(SL.GATHER, 'light: gather'); L.pGather2 = cp(SL.GATHER2, 'light: gather 2');
     L.pDepth = rp(SL.BODY_DEPTH, 'light: body', [{ format: 'r32float' }], true, 'less');
     L.pBody = rp(SL.BODY_LIT, 'body lit', [{ format }, { format: 'r32float' }], true, 'less-equal');
+    L.pBodyOwn = rp(SL.BODY_OWN, 'body lit, trained colours', [{ format }, { format: 'r32float' }], true, 'less-equal');
     L.pSky = rp(SL.SKY, 'environment', [{ format }, { format: 'r32float', writeMask: 0 }], false, 'always');
     L.bgGather = this.bg(L.pGather, [[0, L.u], [1, L.grid], [2, L.z], [3, L.half]]);
     L.bgGather2 = this.bg(L.pGather2, [[0, L.half], [1, L.map]]);
@@ -316,11 +341,17 @@ export class FurRenderer {
     L.bgDepth = this.bind(L.pDepth, [[0, this.bFrame[0]], [1, J], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [10, L.u]]);
     L.bgCast = this.bind(L.pCast, [[0, this.bFrame[0]], [1, J], [2, this.bStrand], [3, this.bGauss], [4, this.bGst], [5, L.grid], [8, L.z], [9, this.bSOut], [10, L.u], [11, L.hairs]]);
     L.bgStr = [0, 1].map((i) => this.bind(L.pStr, [[0, this.bFrame[i]], [1, J], [2, this.bStrand], [3, this.bGauss], [4, this.bGst], [5, this.bRecG], [6, this.bRecC], [7, this.bScratch],
-      [8, this.texZ], [9, this.bSOut], [10, L.u], [11, L.hairs], [12, skin], [13, L.map], [16, E.gloss], [17, L.round]]));
+      [8, this.texZ], [9, this.bSOut], [10, L.u], [11, L.hairs], [12, skin], [13, L.map], [16, E.gloss], [17, L.round], [19, L.coat], [20, L.seen]]));
     L.bgBody = [0, 1].map((i) => this.bind(L.pBody, [[0, this.bFrame[i]], [1, J], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [5, L.corner], [6, L.bn], [10, L.u], [12, skin],
-      [13, L.map], [14, L.sampler], [15, L.eyes], [16, E.gloss], [17, L.round]]));
+      [13, L.map], [14, L.sampler], [15, L.eyes], [16, E.gloss], [17, L.round], [20, L.seen]]));
+    L.bgBodyOwn = [0, 1].map((i) => this.bind(L.pBodyOwn, [[0, this.bFrame[i]], [1, J], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [5, this.bBodyRgb], [6, L.bn], [10, L.u], [13, L.map], [14, L.sampler], [20, L.seen]]));
     if (this.grass) this.grass.groups();
+    if (this.under) this.under.groups();
+    if (this.short) this.short.groups();
   }
+  // the undercoat (under.js), when its files have come
+  initShort() { if (this.lt && this.shortFile) { this.short = new Short(this, this.shortFile); this.shortFile = null; } }
+  initUnder(files) { if (this.lt) this.under = new Under(this, files); }
   setSkin(name) { if (this.lt && this.lt.skins[name]) { this.lt.skin = name; this.makeLightBG(); } }
   // the environment map and its turn about the vertical (radians)
   setEnv(id, turn) {
@@ -342,7 +373,24 @@ export class FurRenderer {
     const E = L.envs[L.env], round = L.turn / (2 * Math.PI);
     f.set([...d, half], 16); f.set([L.gloss, E.soft, centre[2], 0.0108], 20); f.set([...E.key, E.share], 24);
     f.set([Math.cos(L.turn), Math.sin(L.turn), round - Math.floor(round), E.grain], 28);
-    E.sh.forEach((c, i) => f.set(c, 32 + 4 * i)); f[35] = E.blade || 0;
+    E.sh.forEach((c, i) => f.set(c, 32 + 4 * i)); f[35] = E.blade || 0; f[39] = L.own ? (L.skin === L.first ? 1 : 2) : 0;
+    // On the animal only L.hard of the sun casts shadows; the rest is spread over about 40 degrees and joins the map's light (air_, shaders_light.js):
+    // a hard sun on a soft coat gives bright and dark patches.
+    const lum = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2], c = Math.cos(L.turn), s = Math.sin(L.turn), at = (x, y, z) => [0.282095, 0.488603 * y, 0.488603 * z, 0.488603 * x,
+      1.092548 * x * y, 1.092548 * y * z, 0.315392 * (3 * z * z - 1), 1.092548 * x * z, 0.546274 * (x * x - y * y)];
+    const wide = at(c * d[0] + s * d[1], c * d[1] - s * d[0], d[2]).map((v, i) => v * Math.PI * (i ? i < 4 ? 2 / 3 * Math.exp(-0.244) : 0.25 * Math.exp(-0.731) : 1));
+    const air = E.sh.map((v, i) => v.map((x, k) => x + (1 - L.hard) * E.key[k] * wide[i]));
+    // its mean strength on the animal: the map's own is taken out, the wanted one (config.js; White = 1) put in (0.2: the sun's hard part, half of it in shadow)
+    const all = [0, 1, 2].map((k) => 0.282095 * air[0][k] + 0.2 * L.hard * E.key[k]), mean = lum(all);
+    f[43] = (L.level[L.env] ?? 1) * L.lift[0] / mean; f[47] = (L.level[L.env] ?? 1) * L.lift[1] / mean;
+    // the darkest side (of all that face the horizon) gets at least L.least of the mean: as much of the light as that takes is spread evenly
+    let low = mean;
+    for (let k = 0; k < 24; k++) { const Y = at(Math.cos(k * Math.PI / 12), Math.sin(k * Math.PI / 12), 0); low = Math.min(low, lum([0, 1, 2].map((i) => Y.reduce((t, v, q) => t + v * air[q][i], 0)))); }
+    const even = Math.max(0, (L.least - low / mean) / (1 - low / mean));
+    air.forEach((v, i) => f.set(v.map((x, k) => x * (1 - even) + (i ? 0 : even * all[k] / 0.282095)), 100 + 4 * i));
+    f[63] = L.hard * (1 - even); f[67] = L.floor; f[103] = L.face; f[55] = L.glint;
+    // light and dark within the coat (furlight, tufts), by as much as the light comes from one side: how deep a hair lies, how it lies to the sun, its tuft
+    const led = 0.5 * lum(E.key) / (0.5 * lum(E.key) + 0.282095 * lum(E.sh[0])); f[51] = L.deep * led; f[59] = L.lay * led; f[107] = L.tufts * led;
     this.device.queue.writeBuffer(L.u, 0, L.buf);
   }
   encodeLight(enc, timing) {
@@ -408,7 +456,7 @@ export class FurRenderer {
   async loadFreeSoon(spec) {
     const ask = this.asked = {};
     if (!this.freeWork) {
-      this.freeWork = new Worker(new URL('./clipwork.js?v=1', import.meta.url), { type: 'module' });
+      this.freeWork = new Worker(new URL('./clipwork.js?v=2', import.meta.url), { type: 'module' });
       this.freeWork.postMessage({ clips: this.freeClips(spec), rig: this.rig, fps: this.man.guides.fps, spec });
     }
     const w = this.freeWork, id = this.askId = (this.askId || 0) + 1;
@@ -507,10 +555,25 @@ export class FurRenderer {
     if (W === this.W && H === this.H) return;
     this.W = W; this.H = H; this.canvas.width = W; this.canvas.height = H;
     if (this.texZ) { this.texZ.destroy(); this.texDepth.destroy(); }
+    if (this.exact) this.makePicture(W, H);
     this.texZ = this.device.createTexture({ size: [W, H], format: 'r32float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
     this.texDepth = this.device.createTexture({ size: [W, H], format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
     this.makeStrandBG();
+  }
+
+  // the picture in 16-bit floats, and the pass that brings it on the screen
+  makePicture(W, H) {
+    const dev = this.device;
+    if (!this.pShow) {
+      const m = dev.createShaderModule({ label: 'show', code: `@group(0) @binding(0) var from_: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0); }
+@fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { return vec4<f32>(textureLoad(from_, vec2<i32>(p.xy), 0).rgb, 1.0); }` });
+      this.pShow = dev.createRenderPipeline({ label: 'show', layout: 'auto', vertex: { module: m, entryPoint: 'vs' }, fragment: { module: m, entryPoint: 'fs', targets: [{ format: this.shown }] } });
+    }
+    if (this.texPic) this.texPic.destroy();
+    this.texPic = dev.createTexture({ size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    this.viewPic = this.texPic.createView(); this.bgShow = this.bind(this.pShow, [[0, this.texPic]]);
   }
 
   // ------------------------------------------------------------------------------------------- one frame
@@ -612,7 +675,7 @@ export class FurRenderer {
     const cen = this.between(c.cen, 3, this.frame), head = this.between(c.head, 2, this.frame);
     const lift = cen[2] - c.restCen[2];
     const strength = 0.42 * Math.max(0.25, Math.min(1, 1 - lift / 0.5));
-    const tex = this.ctx.getCurrentTexture(), view = tex.createView();
+    const tex = this.ctx.getCurrentTexture(), screen = tex.createView(), view = this.exact ? this.viewPic : screen;
     const fy = o.fy, zc = o.dist;
     let pickSide = -1, statsCopied = false;
     if (o.pick && !this.pickBusy) pickSide = o.sides.findIndex((s) => o.pick[0] >= s.x0 && o.pick[0] < s.x1);
@@ -623,12 +686,12 @@ export class FurRenderer {
     const pSplat = v24 ? this.pSplat2 : this.pSplat, bgSplat = v24 ? this.bgSplat2 : this.bgSplat;
     const timed = this.ts && !this.ts.busy;
     const tsw = (i, a) => (timed && i === 0 ? { timestampWrites: { querySet: this.ts.qs, beginningOfPassWriteIndex: a, endOfPassWriteIndex: a + 1 } } : {});
-    const isLit = (sd) => v24 && !!this.lt && sd.fur && sd.colour === SL.LIT;
+    const isLit = (sd) => v24 && !!this.lt && sd.fur && (sd.colour === SL.LIT || sd.colour === SL.OWN);
     const lit = o.sides.some(isLit);
     if (lit) this.writeLight(cen);
     let mapped = false;
     o.sides.forEach((sd, i) => {
-      const litSide = isLit(sd);
+      const litSide = isLit(sd), under = sd.under && sd.fur && sd.body === 1 && v24 ? this.under : null, coat = !!(under && sd.hairs), short = sd.short && sd.fur && sd.body === 1 && !under && !o.solo && v24 ? this.short : null;      // coat: opaque hairs (strands.js) under the Gaussians
       const fu = new Uint32Array(this.frameBuf), ff = new Float32Array(this.frameBuf);
       ff.set(o.cam.m, 0);
       ff[16] = o.cam.pos[0]; ff[17] = o.cam.pos[1]; ff[18] = o.cam.pos[2]; ff[19] = 0;
@@ -639,13 +702,14 @@ export class FurRenderer {
       fu[36] = o.dynOn ? 1 : 0; fu[37] = o.shOn ? 1 : 0; fu[38] = sd.body; fu[39] = sd.colour;
       fu[40] = sd.style; fu[41] = o.selected; fu[42] = o.solo && o.selected !== 0xffffffff ? 1 : 0; ff[43] = sd.lod;
       ff[44] = sd.size; ff[45] = this.man.config.overlap; ff[46] = this.man.config.length_floor; ff[47] = this.man.sh_scale;
-      ff[48] = this.man.config.depth_abs_tolerance; ff[49] = this.man.config.depth_rel_tolerance; ff[50] = 0; ff[51] = 0;
+      ff[48] = under ? 0.004 : this.man.config.depth_abs_tolerance; ff[49] = under ? 0 : this.man.config.depth_rel_tolerance; ff[50] = under ? sd.under[0] : 0; ff[51] = under ? sd.under[1] : 0;
       ff[52] = o.bgTop[0]; ff[53] = o.bgTop[1]; ff[54] = o.bgTop[2]; ff[55] = 1;
       fu[56] = o.highlight ? 1 : 0; fu[57] = sd.fur ? 1 : 0; fu[58] = o.bodyRgb ?? 0x8c8a8e; fu[59] = smOn ? 1 : 0;
       ff[60] = sd.x0; ff[61] = sd.x1; ff[62] = sd.merge || 0; ff[63] = sd.wide || 1;
       ff[64] = cen[0]; ff[65] = cen[1]; ff[66] = this.groundZ; ff[67] = 0.42;
       ff[68] = strength; ff[69] = head[0]; ff[70] = head[1]; ff[71] = 0;
       ff.set([...o.bgTop, 1], 72); ff.set([...o.bgBot, o.vignette ?? 1], 76);      // bg_bot.w = vignette
+      { const v = this.man.seen_views; ff.set(v && this.repair?.on ? [v.low, v.high, v.per_m, 0] : [-9, 9, 0, 0], 80); }
       device.queue.writeBuffer(this.bFrame[i], 0, this.frameBuf);
       const sx = Math.max(0, Math.floor(sd.x0)), sw = Math.max(1, Math.min(W, Math.ceil(sd.x1)) - sx);
       const first = i === 0;
@@ -663,15 +727,18 @@ export class FurRenderer {
           rp.setPipeline(this.pBg); rp.setBindGroup(0, this.bgBg[i]); rp.draw(3);
           rp.setPipeline(this.pShadow); rp.setBindGroup(0, this.bgShadow[i]); rp.draw(6);
         }
-        const skinned = litSide && sd.body === 1;
-        rp.setPipeline(skinned ? this.lt.pBody : this.pBody); rp.setBindGroup(0, skinned ? this.lt.bgBody[i] : c.bgBody[i]); rp.draw(this.bodyF.length);
+        const skinned = litSide && sd.body === 1, own = sd.colour === SL.OWN, Lt = this.lt; if (under) under.own = own;
+        if (under) under.first(rp, i); else { rp.setPipeline(!skinned ? this.pBody : own ? Lt.pBodyOwn : Lt.pBody); rp.setBindGroup(0, (!skinned ? c.bgBody : own ? Lt.bgBodyOwn : Lt.bgBody)[i]); rp.draw(this.bodyF.length); }
         rp.end();
-        if (tall) this.grass.encode(enc, i, view, sx, sw, tall, o.cam, o.thin || 1, timed && i === 0 ? { timestampWrites: { querySet: this.ts.qs, endOfPassWriteIndex: 1 } } : {}, o.hand, o.sec || 0);
+        if (coat) under.hairs.place(enc, i);
+        if (short) short.place(enc, i);
+        if (under && !(coat && tall)) under.draw(enc, i, view, sx, sw, litSide, coat);
+        if (tall) this.grass.encode(enc, i, view, sx, sw, tall, o.cam, o.thin || 1, timed && i === 0 ? { timestampWrites: { querySet: this.ts.qs, endOfPassWriteIndex: 1 } } : {}, o.hand, o.sec || 0, under, coat);
       }
       if (sd.fur) {
         enc.clearBuffer(this.bScratch, 0, S.NBINS * 4);
         const pa = enc.beginComputePass(tsw(i, 2));
-        pa.setPipeline(litSide ? this.lt.pStr : pStr); pa.setBindGroup(0, litSide ? this.lt.bgStr[i] : bgStr[i]); pa.dispatchWorkgroups(Math.ceil(R / 64));
+        pa.setPipeline(litSide ? this.lt.pStr : under ? under.pStr : pStr); pa.setBindGroup(0, litSide ? this.lt.bgStr[i] : under ? under.bgStr[i] : bgStr[i]); pa.dispatchWorkgroups(Math.ceil(R / 64));
         pa.end();
         const ps = enc.beginComputePass(tsw(i, 4));
         ps.setBindGroup(0, this.bgScan);
@@ -694,12 +761,19 @@ export class FurRenderer {
         const rp = enc.beginRenderPass({ ...tsw(i, 6), colorAttachments: [{ view, loadOp: 'load', storeOp: 'store' }],
           depthStencilAttachment: { view: (tall ? this.grass.front : this.texDepth).createView(), depthLoadOp: 'load', depthStoreOp: 'store' } });
         rp.setScissorRect(sx, 0, sw, H);
-        if (sd.fur && tall) { rp.setPipeline(this.grass.pFur); rp.setBindGroup(0, this.grass.bgFur[i]); rp.drawIndirect(this.bIndirect, 0); }
+        if (short) short.draw(rp, i);
+        if (under) { rp.setPipeline(tall ? under.pFurGrass : under.pFur); rp.setBindGroup(0, (tall ? under.bgFurGrass : under.bgFur)[i]); rp.drawIndirect(this.bIndirect, 0); }
+        else if (sd.fur && tall) { rp.setPipeline(this.grass.pFur); rp.setBindGroup(0, this.grass.bgFur[i]); rp.drawIndirect(this.bIndirect, 0); }
         else if (sd.fur) { rp.setPipeline(pSplat); rp.setBindGroup(0, bgSplat[i]); rp.drawIndirect(this.bIndirect, 0); }
         if (sd.kernels) { rp.setPipeline(this.pLines); rp.setBindGroup(0, c.bgLines[i]); rp.draw(2 * K); }
         rp.end();
       }
     });
+    if (this.exact) {
+      const rp = enc.beginRenderPass({ ...(timed ? { timestampWrites: { querySet: this.ts.qs, beginningOfPassWriteIndex: 10, endOfPassWriteIndex: 11 } } : {}),
+        colorAttachments: [{ view: screen, clearValue: [0, 0, 0, 1], loadOp: 'clear', storeOp: 'store' }] });
+      rp.setPipeline(this.pShow); rp.setBindGroup(0, this.bgShow); rp.draw(3); rp.end();
+    }
     const doPick = pickSide >= 0 && o.sides[pickSide].fur;
     if (doPick) enc.copyBufferToBuffer(this.bPickBest, 0, this.rbPick, 0, 16);
     const doSel = o.selected !== 0xffffffff && !this.selBusy;
@@ -708,7 +782,7 @@ export class FurRenderer {
     this.lastFy = o.fy;
     const depthReq = o.depthAt ? this.depthCopy(enc, o.depthAt, o.cam, o.fy) : null;
     const stamp = timed && o.sides[0].fur;
-    if (stamp) { enc.resolveQuerySet(this.ts.qs, 0, 10, this.ts.res, 0); enc.copyBufferToBuffer(this.ts.res, 0, this.ts.rb, 0, 80); }
+    if (stamp) { enc.resolveQuerySet(this.ts.qs, 0, 12, this.ts.res, 0); enc.copyBufferToBuffer(this.ts.res, 0, this.ts.rb, 0, 96); }
     let grab = null;      // pixels of this frame, copied in its own command buffer (fur.rnd.grab())
     if (this.grabReq) {
       const row = Math.ceil(W * 4 / 256) * 256;
@@ -722,7 +796,7 @@ export class FurRenderer {
       this.ts.last = this.ts.rb.mapAsync(GPUMapMode.READ).then(() => {
         const t = new BigInt64Array(this.ts.rb.getMappedRange().slice(0)); this.ts.rb.unmap(); this.ts.busy = false;
         const ms = (a) => Number(t[a + 1] - t[a]) / 1e6;
-        this.passMs = { body: ms(0), strands: ms(2), sort: ms(4), splat: ms(6), light: lit ? ms(8) : 0, total: Number(t[7] - (lit ? t[8] : t[0])) / 1e6, path: v24 ? 'v24' : 'v23' };
+        this.passMs = { body: ms(0), strands: ms(2), sort: ms(4), splat: ms(6), light: lit ? ms(8) : 0, total: Number(t[this.exact ? 11 : 7] - (lit ? t[8] : t[0])) / 1e6, path: v24 ? 'v24' : 'v23' };
         return this.passMs;
       });
     }
@@ -731,7 +805,7 @@ export class FurRenderer {
         const src = new Uint8Array(grab.buf.getMappedRange()), px = new Uint8Array(W * H * 4);
         for (let y = 0; y < H; y++) px.set(src.subarray(y * grab.row, y * grab.row + W * 4), y * W * 4);
         grab.buf.unmap(); grab.buf.destroy();
-        grab.res({ W, H, px, bgra: this.format === 'bgra8unorm', path: v24 ? 'v24' : 'v23' });
+        grab.res({ W, H, px, bgra: this.shown === 'bgra8unorm', path: v24 ? 'v24' : 'v23' });
       });
     }
     if (depthReq) this.depthRead(depthReq);

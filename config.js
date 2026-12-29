@@ -149,7 +149,7 @@ export const BODY_SWATCHES = [
 ];
 
 // pixels drawn, as a share of the window's width and height (a quarter, a half, all of them); apart from the quality in Advanced
-export const RESOLUTIONS = [{ id: 'low', zh: '低', en: 'Low', scale: 0.5 }, { id: 'mid', zh: '中', en: 'Medium', short: { en: 'Med' }, scale: 0.71 }, { id: 'high', zh: '高', en: 'High', scale: 1 }];
+export const RESOLUTIONS = [{ id: 'low', zh: '低', en: 'Low', scale: 0.5 }, { id: 'mid', zh: '中', en: 'Medium', scale: 0.71 }, { id: 'high', zh: '高', en: 'High', scale: 1 }];
 
 // interaction tool on the left (the author, 11-25): stroking the fur, with its own settings. The hair dryer of v18 was
 // dropped by the author the same day (it looked no different from stroking).
@@ -163,28 +163,37 @@ export const TOOLS = [
       { key: 'press', zh: '下压', en: 'Press down', unit: '', min: 0, max: 1, step: 0.05, value: 0.4 },
     ] },
 ];
+// the animals; their data/ and light/ lie in `dir`. The page opens with the first (or ?pet=ID); another one's files are fetched when it is chosen
+export const PETS = [
+  { id: 'collie', dir: '', zh: '边牧', en: 'Collie', picture: 'assets/pet_collie.jpg' },
+  { id: 'cat', dir: 'pets/cat/', zh: '小猫', en: 'Cat', picture: 'assets/pet_cat.jpg' },
+];
 // what the fur shows: the colours its Gaussians were trained with, or the texture of the mesh under an environment map
 export const LOOKS = [
-  { id: 'gauss', zh: '高斯外观', en: 'Gaussian look' },
-  { id: 'mesh', zh: '贴图外观', en: 'Mesh texture' },
+  { id: 'gauss', zh: '高斯外观', en: 'Gaussian look', lit: 10, env: 'white', lift: 0.72 },
+  { id: 'mesh', zh: '贴图（实验）', en: 'Texture (Lab)', lit: 9, env: 'lawn', lift: 1.25 },
 ];
 // the environment maps (light/env_ID.png, thumb_ID.jpg; made by tools/envs.py)
+// White: the trained colours as they are; only for the Gaussian look. It counts as an even, mild light: a room by day, strength 1.
+// level: mean strength of an environment's light on the animal against White's. lift (above): what shadows and highlights take
+// from or add to that mean, measured over the views all round so that the animal's mean brightness follows the level
+export const WHITE = { id: 'white', zh: '白色', en: 'White' };
 export const ENVS = [
-  { id: 'lawn', zh: '草地', en: 'Meadow' },
-  { id: 'green', zh: '大草坪', en: 'Lawn' },
-  { id: 'hill', zh: '青草坡', en: 'Green hill' },
-  { id: 'plain', zh: '草原', en: 'Grassland' },
-  { id: 'alps', zh: '山脚草地', en: 'Mountains' },
-  { id: 'meadow', zh: '日出', en: 'Sunrise' },
-  { id: 'park', zh: '公园', en: 'Park' },
-  { id: 'seaside', zh: '海边日落', en: 'Seaside' },
-  { id: 'city', zh: '城市', en: 'City' },
-  { id: 'room', zh: '室内', en: 'Room' },
-  { id: 'studio', zh: '摄影棚', en: 'Studio' },
+  { id: 'lawn', zh: '草地', en: 'Meadow', level: 1.1 },
+  { id: 'green', zh: '大草坪', en: 'Lawn', level: 1.1 },
+  { id: 'hill', zh: '青草坡', en: 'Green hill', level: 1.1 },
+  { id: 'plain', zh: '草原', en: 'Grassland', level: 1.1 },
+  { id: 'alps', zh: '山脚草地', en: 'Mountains', level: 1.1 },
+  { id: 'meadow', zh: '日出', en: 'Sunrise', level: 1.0 },
+  { id: 'park', zh: '公园', en: 'Park', level: 1.0 },
+  { id: 'seaside', zh: '海边日落', en: 'Seaside', level: 1.0 },
+  { id: 'city', zh: '城市', en: 'City', level: 1.05 },
+  { id: 'room', zh: '室内', en: 'Room', level: 1.0 },
+  { id: 'studio', zh: '摄影棚', en: 'Studio', level: 1.0 },
 ];
 // the body's textures (light/NAME.png)
 export const SKINS = [
-  { id: 'original', zh: '黑白', en: 'Black & white' },
+  { id: 'original', zh: '原色', en: 'Original' },
   { id: 'chestnut', zh: '栗色', en: 'Chestnut' },
 ];
 // stroke: acceleration (m/s^2) at strength 1; each guide's equilibrium moves by a / omega^2, saturated at 0.75
@@ -199,7 +208,7 @@ export const TEXT = {
     subtitle: '从图像重建的动物毛发 · 实时动力学',
     statsTitle: '统计', stStrands: '毛发', stGauss: '沿毛高斯', stKernels: '细层核', stDrawn: '本帧绘制', stFps: '帧率',
     uStrands: '根', uGauss: '个', uKernels: '个', uDrawnSuffix: '个高斯',
-    loading: '加载中', preparing: '准备显卡…',
+    loading: '加载中', petFailed: '加载失败', preparing: '准备显卡…',
     play: '播放', pause: '暂停', slow: '慢放', dynamics: '毛发动力学', compare: '对比',
     advanced: '高级', about: '关于', close: '关闭', fullscreen: '全屏', lang: 'EN',
     size: '高斯大小', density: '显示比例', colourBy: '颜色', styleBy: '画法',
@@ -209,8 +218,8 @@ export const TEXT = {
     secDyn: '毛发动力学', preset: '预设', collide: '身体碰撞', floor: '不低于静止高度', reset: '从静止重新开始',
     secRender: '画面', under: '身体颜色（毛下面）', pickColour: '自选颜色', sh: '随视角变化的颜色', quality: '画质', resolution: '分辨率', auto: '自动', fps: '帧率',
     secGauss: '高斯视图', solo: '只看这根毛', unselect: '取消选中',
-    follow: '镜头跟随', qHigh: '高', qMed: '中', qLow: '低',
-    repair: '修补没拍到的部分（背中线、脚底）',
+    follow: '镜头跟随', qHigh: '高', qMed: '中', qLow: '低', qLowest: '最低',
+    repair: '给没拍到的毛补色', short: '会动的短底绒',
     skin: '皮肤松弛（抖动时皮毛跟着甩）',
     legendNative: '每个椭圆是一个沿毛高斯（2σ），用它渲染时的颜色',
     legendDir: '颜色 = 0.5(t+1)，t 为高斯沿毛的方向',
@@ -220,6 +229,7 @@ export const TEXT = {
     noWebGPU: '这个浏览器不支持 WebGPU。请用 Chrome 或 Edge（113 以上），或 Safari（iOS / macOS 26 以上）打开。',
     tooBig: (need, have) => `显卡缓冲区上限不够：需要 ${need} MB，这块显卡只给 ${have} MB。`,
     deviceLost: '显卡连接中断，请刷新页面。',
+    labHead: '实验功能', labNote: '贴图由照片投影到身体上，可能出现投影错误，外观也可能和原来差别很大。',
     environment: '环境光', turnEnv: '方向', skinTexture: '贴图', interact: '互动', settings: '设置', toolOff: '再点一次退出',
     strandMotion: '逐根运动', strandErr: '逐根动力学无法在这块显卡上编译，已用场的核', hideStats: '隐藏（底栏的“统计”可以再打开）',
   },
@@ -228,7 +238,7 @@ export const TEXT = {
     subtitle: 'Animal fur reconstructed from images · live dynamics',
     statsTitle: 'Statistics', stStrands: 'Strands', stGauss: 'Strand-aligned Gaussians', stKernels: 'Fine kernels', stDrawn: 'Drawn this frame', stFps: 'Frame rate',
     uStrands: '', uGauss: '', uKernels: '', uDrawnSuffix: 'Gaussians',
-    loading: 'Loading', preparing: 'Preparing the GPU…',
+    loading: 'Loading', petFailed: 'Failed', preparing: 'Preparing the GPU…',
     play: 'Play', pause: 'Pause', slow: 'Slow', dynamics: 'Fur dynamics', compare: 'Compare',
     advanced: 'Advanced', about: 'About', close: 'Close', fullscreen: 'Full screen', lang: '中文',
     size: 'Gaussian size', density: 'Shown', colourBy: 'Colour', styleBy: 'Draw as',
@@ -238,8 +248,8 @@ export const TEXT = {
     secDyn: 'Fur dynamics', preset: 'Preset', collide: 'Body collision', floor: 'Not below rest height', reset: 'Restart from rest',
     secRender: 'Picture', under: 'Body colour (under the fur)', pickColour: 'Pick a colour', sh: 'View-dependent colour', quality: 'Quality', resolution: 'Resolution', auto: 'Auto', fps: 'Frame rate',
     secGauss: 'Gaussian view', solo: 'Only this strand', unselect: 'Clear selection',
-    follow: 'Camera follows', qHigh: 'High', qMed: 'Medium', qLow: 'Low',
-    repair: 'Repair unseen fur (back midline, paw soles)',
+    follow: 'Camera follows', qHigh: 'High', qMed: 'Medium', qLow: 'Low', qLowest: 'Lowest',
+    repair: 'Fill in fur no photo shows', short: 'Moving undercoat',
     skin: 'Loose skin (the coat swings in a shake)',
     legendNative: 'Each ellipse is one strand-aligned Gaussian (2σ), in its rendered colour',
     legendDir: 'Colour = 0.5(t+1), t = the direction of the Gaussian along its strand',
@@ -249,6 +259,7 @@ export const TEXT = {
     noWebGPU: 'This browser has no WebGPU. Please open the page in Chrome or Edge (113 or later) or Safari (iOS / macOS 26 or later).',
     tooBig: (need, have) => `The GPU buffer limit is too small: ${need} MB needed, ${have} MB available.`,
     deviceLost: 'The GPU connection was lost; please reload the page.',
+    labHead: 'Experimental', labNote: 'The texture is projected onto the body from the photos. Projection errors can occur, and the look can differ strongly from the original.',
     environment: 'Environment', turnEnv: 'Direction', skinTexture: 'Texture', interact: 'Interact', settings: 'Settings', toolOff: 'Click again to leave',
     strandMotion: 'Strand motion', strandErr: 'Per-strand dynamics did not compile on this GPU; using kernels', hideStats: 'Hide (Statistics in the bar shows it again)',
   },

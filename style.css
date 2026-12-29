@@ -87,6 +87,18 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
   transition: opacity .2s, transform .2s; }
 .hint.show { opacity: 1; transform: translate(-50%, 0); }
 
+/* ---------------------------------------------------------------- left: the animals, a ring round the one on screen */
+.pets { position: fixed; left: 20px; top: 92px; display: flex; flex-direction: column; gap: 9px; padding: 7px; border-radius: 15px; z-index: 2; }
+nav.pets button { width: 84px; height: 63px; }
+/* its files are on the way: the picture clears from left to right */
+.pets button::before { content: ''; position: absolute; inset: 0; opacity: 0; transition: opacity .25s;
+  background: linear-gradient(90deg, transparent var(--got, 0%), rgba(255, 255, 255, .68) var(--got, 0%)); }
+.pets button.coming::before { opacity: 1; }
+.pets button span { font-variant-numeric: tabular-nums; }
+/* the last picture of the animal before, over the canvas until the next one stands there */
+#still { position: fixed; inset: 0; width: 100%; height: 100%; transition: opacity .45s; } #still.gone { opacity: 0; pointer-events: none; }
+@media (max-height: 560px) { .pets { flex-direction: row; } }
+
 /* ---------------------------------------------------------------- left: the interaction tool (a 32 px split pill) */
 .tools { position: fixed; left: 20px; top: 50%; transform: translateY(-50%); padding: 2px; border-radius: 999px; z-index: 3; }
 #toollist { display: flex; flex-direction: column; gap: 2px; }
@@ -297,14 +309,14 @@ body:has(#adv.open) #advbtn { background: var(--on); color: var(--ink); }      /
 
 /* ---------------------------------------------------------------- everything answers softly */
 /* a button gives way under the finger and springs back */
-.pill, .icon, .play, .chip, .stclose, .swatch, .envs button { transition: transform .4s var(--spring), background .2s, color .2s, border-color .2s, box-shadow .2s; }
-.pill:active, .icon:active, .play:active, .chip:active, .stclose:active, .swatch:active, .tool:active, .envs button:active { transform: scale(.94); }
+.pill, .icon, .play, .chip, .stclose, .swatch, :is(.envs, .pets) button { transition: transform .4s var(--spring), background .2s, color .2s, border-color .2s, box-shadow .2s; }
+.pill:active, .icon:active, .play:active, .chip:active, .stclose:active, .swatch:active, .tool:active, :is(.envs, .pets) button:active { transform: scale(.94); }
 /* panels grow out of their corner and go back into it */
-.envpanel, .toolpanel, .gtools, .klegend, .card, .stats, #divider { transition: opacity .22s, transform .45s var(--spring), display .22s allow-discrete; }
-.envpanel { transform-origin: 50% 0; } .toolpanel { transform-origin: 20px 0; } .gtools, .klegend { transform-origin: 100% 100%; } .card, .stats { transform-origin: 0 100%; }
-:is(.envpanel, .toolpanel, .gtools, .klegend, .card, .stats)[style*="none"] { opacity: 0; transform: scale(.93); pointer-events: none; }
+.envpanel, .labpanel, .toolpanel, .gtools, .klegend, .card, .stats, #divider { transition: opacity .22s, transform .45s var(--spring), display .22s allow-discrete; }
+.envpanel, .labpanel { transform-origin: 50% 0; } .toolpanel { transform-origin: 20px 0; } .gtools, .klegend { transform-origin: 100% 100%; } .card, .stats { transform-origin: 0 100%; }
+:is(.envpanel, .labpanel, .toolpanel, .gtools, .klegend, .card, .stats)[style*="none"] { opacity: 0; transform: scale(.93); pointer-events: none; }
 #divider[style*="none"] { opacity: 0; }
-@starting-style { :is(.envpanel, .toolpanel, .gtools, .klegend, .card, .stats) { opacity: 0; transform: scale(.93); } #divider { opacity: 0; } }
+@starting-style { :is(.envpanel, .labpanel, .toolpanel, .gtools, .klegend, .card, .stats) { opacity: 0; transform: scale(.93); } #divider { opacity: 0; } }
 
 /* ---------------------------------------------------------------- loading */
 #loading { position: fixed; inset: 0; background: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0; z-index: 10; }
@@ -317,36 +329,36 @@ body:has(#adv.open) #advbtn { background: var(--on); color: var(--ink); }      /
 /* ---------------------------------------------------------------- narrower windows */
 /* ---------------------------------------------------------------- right: the look of the fur and its environment */
 .looks { position: fixed; right: 20px; top: 58px; width: 212px; z-index: 1; display: flex; flex-direction: column; gap: 8px; }
-.looks #lookseg, .res { height: var(--h); }
-/* the resolution, to the left of the look */
-.lookrow { position: relative; }
-.res { position: absolute; right: calc(100% + 8px); top: 0; display: flex; align-items: center; gap: 6px; padding: 0 0 0 12px; border-radius: 999px; white-space: nowrap;
-  color: var(--ink); font-weight: 500; transition: transform .5s var(--spring); }
-body:has(#adv.open) .res { transform: translateX(-100px); }           /* beside the Advanced sheet */
+.looks #lookseg { height: var(--h); }
 @media (min-width: 1001px) { body:has(#adv.open) .hint { left: calc(50% - 175px); } }
 .looks .seg.full { display: flex; }
 .looks .seg.full button { flex: 1; padding: 0 6px; }
-.looks .envpanel { position: static; padding: 9px 10px 10px; background: var(--glass-read); }
-.envpanel .second { margin-top: 9px; }
+.looks .panel { position: static; padding: 0 10px; background: var(--glass-read); }
+/* the environment: one line with what is chosen; a click unfolds the pictures and the direction */
+.envhead { display: flex; align-items: center; gap: 7px; width: 100%; height: 34px; padding: 0; color: var(--ink); font-size: 12.5px; }
+.envhead span { flex: 1; text-align: left; font-weight: 600; } .envhead b { font-weight: 500; white-space: nowrap; }
+.envhead i { width: 26px; height: 16px; border-radius: 5px; background-size: cover; background-position: center; box-shadow: 0 0 0 1px var(--hair-2); }
+.envhead svg { width: 15px; height: 15px; margin-right: -3px; transition: transform .45s var(--spring); } .envpanel.open .envhead svg { transform: rotate(180deg); }
+.fold { display: grid; grid-template-rows: 0fr; margin: 0 -10px; transition: grid-template-rows .4s cubic-bezier(.3, .9, .3, 1); } .envpanel.open .fold { grid-template-rows: 1fr; }
+.fold > div { min-height: 0; overflow: hidden; padding: 0 10px; visibility: hidden; transition: visibility .4s; } .envpanel.open .fold > div { visibility: visible; }
+.fold .envs { padding-top: 4px; } .fold .row { padding-bottom: 6px; }
+.looks .labpanel { padding: 10px; }
+.labpanel .lab { margin-bottom: 9px; padding: 7px 9px 8px; border-radius: 9px; background: #ffe9b8; color: #3b2a00; font-size: 11.5px; line-height: 1.4; }
+.labpanel .lab b { display: block; font-size: 12px; }
 .envpanel .row label { flex: none; }
 .envpanel .row input { flex: 1; min-width: 0; margin: 0 4px 0 8px; }
 /* over the photograph the brand sits on glass like everything else */
 .lit .brand { left: 14px; top: 12px; padding: 9px 14px 8px 11px; border-radius: 14px; background: var(--glass-read);
   -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--edge), var(--shadow); }
 .envs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 7px; }
-.envs button { position: relative; height: 48px; border-radius: 8px; background-size: cover; background-position: center; overflow: hidden;
+:is(.envs, .pets) button { position: relative; height: 48px; border-radius: 8px; background-size: cover; background-position: center; overflow: hidden;
   box-shadow: 0 0 0 1px var(--hair-2); transition: box-shadow .15s; }
-.envs button span { position: absolute; left: 0; right: 0; bottom: 0; padding: 9px 7px 3px; text-align: left; font-size: 11px; font-weight: 600; color: #fff;
+:is(.envs, .pets) button span { position: absolute; left: 0; right: 0; bottom: 0; padding: 9px 7px 3px; text-align: left; font-size: 11px; font-weight: 600; color: #fff;
   background: linear-gradient(rgba(20, 16, 32, 0), rgba(20, 16, 32, .62)); }
-.envs button:hover { box-shadow: 0 0 0 1px rgba(43, 35, 67, .45); }
+:is(.envs, .pets) button:hover { box-shadow: 0 0 0 1px rgba(43, 35, 67, .45); }
 .envs { position: relative; }
 .ringthumb { position: absolute; left: 0; top: 0; border-radius: 8px; box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--ink); pointer-events: none; transition: opacity .2s; }
 
-@media (max-width: 1500px) {                 /* the hint and the name tags sit below the resolution */
-  .hint { top: 98px; }
-  #divider { --tt: 98px; }
-  body:has(#hint.show) #divider { --tt: 132px; }
-}
 @media (max-width: 1344px) {                 /* the Advanced sheet would cover the end of the player bar */
   #adv { bottom: 66px; }
 }
@@ -365,14 +377,7 @@ body:has(#adv.open) .res { transform: translateX(-100px); }           /* beside 
   #divider { --tt: 114px; }
   body:has(#hint.show) #divider { --tt: 148px; }
 }
-@media (max-width: 1000px) {                 /* no room beside the look: the resolution sits under it */
-  .lookrow { display: flex; flex-direction: column-reverse; gap: 8px; }
-  .res { position: static; justify-content: space-between; }
-  body:has(#adv.open) .res { transform: none; }
-}
 @media (max-width: 760px) {
-  .lookrow { flex-direction: row; gap: 6px; }
-  .res { gap: 3px; padding-left: 9px; } .looks #lookseg { flex: 1; min-width: 0; } .res .seg button { padding: 0 6px; font-size: 11.5px; } .looks #lookseg button { padding: 0 4px; font-size: 11.5px; }
   #statsbtn, .bar .sep { display: none; }                              /* no statistics here */
   .chip { padding: 0 6px; } .progress { min-width: 36px; margin: 0 4px; }
   @media (max-width: 480px) { #fs { display: none; } }                 /* the settings stay in reach */
@@ -383,16 +388,15 @@ body:has(#adv.open) .res { transform: translateX(-100px); }           /* beside 
   .gtools, .klegend { bottom: 102px; }
   .tools { top: 64px; transform: none; }
   .toolpanel { top: 102px !important; }
+  .pets { left: 10px; top: 104px; gap: 7px; padding: 6px; } nav.pets button { width: 60px; height: 45px; }
+  body:has(#hint.show) .pets { top: 140px; }
   .leftstack { display: none; }
   .brand .logo { height: 17px; }
   .lit .brand { left: 10px; top: 14px; padding: 9px 11px; }
   /* the look and its environment sit above the views: one row of pictures */
   .looks { left: 10px; right: 10px; top: auto; bottom: 102px; width: auto; }
-  .looks .envpanel { padding: 7px 10px 8px; }
-  .envpanel .ph { display: none; }
   .envs { display: flex; overflow-x: auto; gap: 7px; margin: 0 -10px 5px; padding: 4px 14px 5px; scrollbar-width: none; }
   .envs button { flex: 0 0 82px; height: 42px; }
-  .envpanel .seg.small { margin-top: 5px; }
-  body:has(.toolpanel[style*="block"]) .envpanel, body:has(.gtools[style*="block"]) .looks, body:has(.klegend[style*="block"]) .looks { display: none !important; }
+  body:has(.toolpanel[style*="block"]) :is(.envpanel, .labpanel), body:has(.gtools[style*="block"]) .looks, body:has(.klegend[style*="block"]) .looks { display: none !important; }
   .motions { flex-wrap: wrap; justify-content: flex-end; max-width: 55vw; right: 10px; height: auto; border-radius: 15px; }
 }

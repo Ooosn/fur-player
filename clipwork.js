@@ -1,6 +1,6 @@
 // The free motion, put together and prepared off the page's thread. First message: the clips; every further one: a new motion.
-import { buildFree } from './free.js?v=24';
-import { prepareClip } from './clip.js?v=1';
+import { buildFree } from './free.js?v=25';
+import { prepareClip } from './clip.js?v=2';
 let set = null;
 onmessage = ({ data }) => {
   if (data.clips) { set = data; return; }

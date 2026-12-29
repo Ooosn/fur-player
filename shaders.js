@@ -16,8 +16,18 @@ fn polar3(Min: mat3x3<f32>) -> mat3x3<f32> {
   var a = Min[0]; var b = Min[1]; var c = Min[2];
   for (var it = 0; it < 5; it++) {
     let k0 = cross(b, c); let k1 = cross(c, a); let k2 = cross(a, b);
-    let det = dot(a, k0);
-    a = 0.5 * (a + k0 / det); b = 0.5 * (b + k1 / det); c = 0.5 * (c + k2 / det);
+    var det = dot(a, k0); var g = 1.0;
+    if (det < 0.3) {                             // joints that nearly cancel out: scaled steps
+      det = max(det, 1e-6);
+      g = sqrt(sqrt((dot(k0, k0) + dot(k1, k1) + dot(k2, k2)) / (det * det * max(dot(a, a) + dot(b, b) + dot(c, c), 1e-12))));
+      det *= g;
+    }
+    a = 0.5 * (g * a + k0 / det); b = 0.5 * (g * b + k1 / det); c = 0.5 * (g * c + k2 / det);
+  }
+  if (!(abs(dot(a, cross(b, c)) - 1.0) < 1e-3)) {            // a rotation, whatever came in: a hair is never stretched
+    a = a / max(length(a), 1e-9);
+    b = b - dot(a, b) * a; b = b / max(length(b), 1e-9);
+    c = cross(a, b);
   }
   return mat3x3<f32>(a, b, c);
 }
@@ -449,7 +459,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let r = gid.x;
   if (r >= P.R) { return; }
   let sb = r * ${STRAND_STRIDE}u;
-  let g0 = sdata[sb]; let cnt = sdata[sb + 1u];
+  let g0 = sdata[sb]; let cnt = sdata[sb + 1u] & 255u;
   var c = vec3<f32>(0.0); var L = 0.0;
   for (var i = 0u; i < cnt; i++) {
     let g = g0 + i;
@@ -537,7 +547,7 @@ fn grid_avg(q: vec3<f32>) -> vec4<f32> {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let r = gid.x;
   if (r >= P.R) { return; }
-  if (P.mode == 1u && hash32(r ^ 0x9e3779b9u) > P.gdim.w) { return; }      // not drawn at this density
+  if (P.mode == 1u && hash32(r ^ 0x9e3779b9u) > P.gdim.w && (sdata[r * ${STRAND_STRIDE}u + 31u] & 255u) == 0u) { return; }      // not drawn at this density (the head always is)
   let sb = r * ${STRAND_STRIDE}u;
   let i5 = 5u * r;
   var s0 = sstate[i5];
@@ -701,6 +711,7 @@ struct Frame {
   shadow2: vec4<f32>,           // strength, heading cos, heading sin, 0
   bg_top: vec4<f32>,
   bg_bot: vec4<f32>,
+  seen: vec4<f32>,              // heights the training photographs were taken from, as the sine of the angle at a hair's root: from x - z * its height to y - z * its height
 };
 `;
 
@@ -734,6 +745,13 @@ fn oct_dec(u: u32) -> vec3<f32> {
   b += select(t, -t, b >= 0.0);
   return normalize(vec3<f32>(a, b, z));
 }
+// a colour with the lightness it has and the tint of the coat around the hair (word 1 of its data, upper 24 bits; tools/tint.py)
+fn toned(c: vec3<f32>, word: u32) -> vec3<f32> {
+  let n = unpack4x8unorm(word >> 8u).xyz; let k = vec3<f32>(0.2126, 0.7152, 0.0722); let l = dot(c, k); let m = dot(n, k);
+  return select(c, clamp(vec3<f32>(l) + (n - m) * min(l / max(m, 1e-3), 1.0), vec3<f32>(0.0), vec3<f32>(1.0)), m > 0.0);
+}
+// the same, and most of the way to the lightness of the hairs around (low byte of the longest piece's length, word 30)
+fn evened(c: vec3<f32>, sb: u32) -> vec3<f32> { return toned(clamp(c + vec3<f32>(0.75 * 2.0 / 255.0 * (f32(sdata[sb + 30u] & 255u) - 128.0)), vec3<f32>(0.0), vec3<f32>(1.0)), sdata[sb + 1u]); }
 fn sh_gain(base: u32, l: vec3<f32>) -> f32 {
   var c: array<f32, 15>;
   for (var i = 0u; i < 15u; i++) { c[i] = sbyte(sdata[base + 23u + i / 4u], i % 4u) * F.sh_scale; }
@@ -757,7 +775,7 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>, @builtin(num_workgroups)
   if (r >= F.R) { return; }
   let sb = r * ${STRAND_STRIDE}u;
   let g0 = sdata[sb];
-  let cnt = sdata[sb + 1u];
+  let cnt = sdata[sb + 1u] & 255u;
   let isSel = r == F.selected;
   if (F.show_fur == 0u || (F.solo == 1u && !isSel) || (f32(hash32(r ^ 0x9e3779b9u)) * (1.0 / 4294967296.0) >= F.lod && !isSel)) {
     cull(g0, g0 + cnt); return;
@@ -792,9 +810,12 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>, @builtin(num_workgroups)
   var gain = 0.0;
   if (F.sh_on == 1u) {
     let vw = normalize(F.cam.xyz - P);
-    let lv = rtmul(M, vw);
+    var lv = normalize(rtmul(M, vw));
     let qf = vec4<f32>(shalf(sdata[sb + 27u], 0u), shalf(sdata[sb + 27u], 1u), shalf(sdata[sb + 28u], 0u), shalf(sdata[sb + 28u], 1u)) / 32767.0;
     let Mf = quatmat(normalize(qf));
+    // no photograph was taken from far above or below: what this part learned says nothing there, so the nearest height that was photographed is taken
+    let up = clamp(lv.z, max(F.seen.x - F.seen.z * q.z, -0.98), min(F.seen.y - F.seen.z * q.z, 0.98));
+    if (up != lv.z) { lv = vec3<f32>(normalize(lv.xy + 0.4 * abs(lv.z - up) * Mf[2].xy + vec2<f32>(1e-6, 0.0)) * sqrt(1.0 - up * up), up); }
     let l = rmul(Mf, lv);
     gain = sh_gain(sb, l / max(length(l), 1e-8));
   }

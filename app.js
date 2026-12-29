@@ -1,22 +1,28 @@
 // Page logic: loading, interface, camera, interaction tools, frame loop. GPU work is in renderer.js, names and defaults
 // in config.js.
-import { FurRenderer } from './renderer.js?v=67';
+import { FurRenderer } from './renderer.js?v=146';
 import { Orbit, sub, norm, add, scl } from './camera.js?v=23';
-import * as C from './config.js?v=48';
+import * as C from './config.js?v=60';
 import { segment } from './ui.js?v=5';
-import { SKIN_DEFAULT } from './skin.js?v=23';
+import { SKIN_DEFAULT } from './skin.js?v=24';
 
 const $ = (id) => document.getElementById(id);
 const qs = new URLSearchParams(location.search);
 // the time goes with the number of Gaussians, hardly with the resolution. merge: neighbours along a hair become one up to
 // this many px (at 1000 px height); dens: share of the hairs drawn, each 1 / dens as wide. 0 = everything; auto starts at 1
 // thin: grass blades stand this much farther apart, and are wider
-const QUALITY = [{ dens: 1 }, { dens: 1, merge: 4 }, { dens: 1, merge: 7, thin: 1.15 }, { dens: 0.5, merge: 7, thin: 1.35 }, { dens: 0.3, merge: 8, thin: 1.6 }];
+// under: the undercoat, short opaque hairs on it (under.js, strands.js) and loose Gaussian hairs over it: their share where the coat is short and seen from
+// the front, and how many more stand at the outline; wide: how much wider they are drawn, less the more of them there are; dens x wide = 1 for the shadow.
+// Medium, Low, Lowest and the step between are this one method with fewer and fewer loose hairs (29 Dec; before, Low thinned the hairs and drew the rest
+// 3 times as wide: more blurred than Lowest, and slower). bare: the hairs alone, while the undercoat's files come or without the fur's body
+const over = (share, wide, merge, thin, bare) => ({ dens: 1 / wide, wide, merge, thin, under: [share, 1.6], hairs: true, bare: { thin, ...bare } });
+const QUALITY = [{ dens: 1 }, { dens: 1, merge: 4 }, over(0.5, 1.05, 7, 1.15, { dens: 1, merge: 7 }), over(0.3, 1.2, 7, 1.35, { dens: 0.5, merge: 7 }), over(0.15, 1.4, 8, 1.6, { dens: 0.3, merge: 8 }),
+  { ...over(0.06, 1.9, 8, 1.6, { dens: 0.3, merge: 8 }), hairs: false }, over(0.06, 1.9, 8, 1.6, { dens: 0.3, merge: 8 })];
 
 const st = {
   lang: qs.get('lang') || C.DEFAULT_LANG,
   motion: C.DEFAULT_MOTION, view: C.DEFAULT_VIEW, compare: C.DEFAULT_COMPARE, split: C.DEFAULT_SPLIT,
-  playing: qs.get('play') !== '0', slow: false, dyn: true,
+  short: true, playing: qs.get('play') !== '0', slow: false, dyn: true,
   gsize: C.GAUSS.size, gdens: C.GAUSS.density, gcolour: C.GAUSS.colour, gstyle: C.GAUSS.style,
   selected: 0xffffffff, solo: false, pickInfo: null, selInfo: null,
   body: qs.get('body') || C.DEFAULT_BODY, bodyHex: C.BODY_SWATCHES[0].hex, shOn: true, follow: true, quality: qs.get('quality') || 'auto', res: C.RESOLUTIONS.some((r) => r.id === qs.get('res')) ? qs.get('res') : 'high', level: 1, stats: true,
@@ -27,9 +33,10 @@ const st = {
   // how strands move (config.js STRAND_MODES); URL ?strands=0|1|2
   strandMode: qs.get('strands') !== null ? +qs.get('strands') : C.DEFAULT_STRAND_MODE, strandErr: null,
   sparams: Object.fromEntries(C.STRAND_SLIDERS.map((s) => [s.key, s.value])),
-  look: 'mesh', env: qs.get('env') || C.ENVS[0].id, turn: 0, yaw0: 0, skinName: C.SKINS[0].id,
+  look: qs.get('look') === 'mesh' ? 'mesh' : 'gauss', env: Object.fromEntries(C.LOOKS.map((l) => [l.id, l.env])), envOpen: { gauss: false, mesh: true }, turn: Math.max(-180, Math.min(180, Math.round(+qs.get('turn')) || 0)), yaw0: 0, skinName: C.SKINS[0].id,
   toolCfg: Object.fromEntries(C.TOOLS.map((t) => [t.id, Object.fromEntries(t.sliders.map((s) => [s.key, s.value]))])),
 };
+{ const e = qs.get('env'); if (e === 'white' ? st.look === 'gauss' : C.ENVS.some((x) => x.id === e)) st.env[st.look] = e; }
 // pointer state of the tools: hover (client px), hit = body point under the pointer (read back from the body depth),
 // the hand's direction and speed on the body, time of the last touch, time of the gusts
 const tch = { hover: null, hit: null, pressing: false, dir: [1, 0, 0], speed: 0, lastW: null, lastT: 0, lastAct: -1e9, lastGrass: -1e9, grass: null, time: 0, holdAcc: 0, lastZ: 0 };
@@ -37,29 +44,29 @@ if (st.compare && st.view === 'fur') st.view = 'other';
 const T = () => C.TEXT[st.lang];
 
 // ------------------------------------------------------------------------------------------------ loading
-async function fetchBin(url, onBytes) {
-  const res = await fetch(url, { cache: 'no-cache' });
+let pet = C.PETS.find((p) => p.id === qs.get('pet')) || C.PETS[0];          // the animal on screen; its files are in pet.dir, the environments are the same for all
+async function fetchBin(url, onBytes, signal) {
+  const res = await fetch(url, { cache: 'no-cache', signal });
   if (!res.ok) throw new Error(`${url}: ${res.status}`);
   const reader = res.body.getReader(); const chunks = []; let n = 0;
   for (;;) { const { done, value } = await reader.read(); if (done) break; chunks.push(value); n += value.length; onBytes(value.length); }
   const out = new Uint8Array(n); let o = 0; for (const c of chunks) { out.set(c, o); o += c.length; }
   return out.buffer;
 }
-async function loadAsset() {
-  const manifest = await (await fetch('data/manifest.json', { cache: 'no-cache' })).json();
-  const info = await (await fetch('light/light.json', { cache: 'no-cache' })).json();
+async function loadAsset({ dir }, report, signal) {
+  const LIGHT = dir + 'light/', json = async (u) => (await fetch(u, { cache: 'no-cache', signal })).json();
+  const manifest = await json(dir + 'data/manifest.json'), info = await json(LIGHT + 'light.json');
   const total = manifest.total_bytes + info.bytes; let got = 0;
-  const onBytes = (n) => { got += n; $('lfill').style.width = `${(100 * got / total).toFixed(1)}%`;
-    $('lmsg').textContent = `${T().loading} ${(got / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`; };
+  const onBytes = (n) => { got += n; report(got, total); };
   const names = Object.keys(manifest.files); const files = {}; let i = 0;
-  const worker = async () => { while (i < names.length) { const nm = names[i++]; files[nm] = await fetchBin(`data/${nm}.bin`, onBytes); } };
+  const worker = async () => { while (i < names.length) { const nm = names[i++]; files[nm] = await fetchBin(`${dir}data/${nm}.bin`, onBytes, signal); } };
   // the body's textures and what the light needs (tools/player.py, tools/envs.py)
-  const bin = (n) => fetchBin(`light/${n}.bin`, onBytes);
-  const bmp = async (n) => createImageBitmap(new Blob([await fetchBin(`light/${n}.png`, onBytes)], { type: 'image/png' }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-  const [hairs, body_uv, body_n, env, eyes, ...pics] = await Promise.all([bin('hairs'), bin('body_uv'), bin('body_n'), bin('env'), bmp('eyes'),
+  const bin = (n) => fetchBin(`${n === 'env' ? 'light/' : LIGHT}${n}.bin`, onBytes, signal);
+  const bmp = async (n) => createImageBitmap(new Blob([await fetchBin(`${n.startsWith('env_') ? 'light/' : LIGHT}${n}.png`, onBytes, signal)], { type: 'image/png' }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const [coat, hairs, body_uv, body_n, bounce, env, eyes, ...pics] = await Promise.all([info.coat ? bin('coat') : null, bin('hairs'), bin('body_uv'), bin('body_n'), bin('bounce'), bin('env'), bmp('eyes'),
     ...info.textures.map(bmp), ...info.envs.map((e) => bmp(`env_${e.id}`)), worker(), worker(), worker(), worker()]);
   const n = info.textures.length;
-  return { manifest, files, light: { info, hairs, body_uv, body_n, env, eyes, textures: Object.fromEntries(info.textures.map((t, k) => [t, pics[k]])),
+  return { dir, manifest, files, light: { info, coat, hairs, body_uv, body_n, bounce, env, eyes, textures: Object.fromEntries(info.textures.map((t, k) => [t, pics[k]])),
     pictures: Object.fromEntries(info.envs.map((e, k) => [e.id, pics[n + k]])) } };
 }
 
@@ -75,7 +82,7 @@ function applyLang() {
   $('lang').textContent = t.lang;
   $('followlbl').textContent = t.follow;
   $('fs').title = t.fullscreen; $('advbtn').title = t.advanced;
-  buildMotions(); buildViews(); buildPresets(); buildSliders(); buildSkinSliders(); buildGaussSelects(); buildQuality(); updatePanels(); updateCard(); fillStats();
+  buildPets(); buildMotions(); buildViews(); buildPresets(); buildSliders(); buildSkinSliders(); buildGaussSelects(); buildQuality(); updatePanels(); updateCard(); fillStats();
   buildTools(); buildStrandUI(); buildBodyUI();
   $('stclose').title = t.hideStats;
   buildAbout();
@@ -166,7 +173,7 @@ function buildViews() {
   segment($('viewseg'), Object.entries(C.VIEWS).filter(([id]) => id !== 'other').map(([id, v]) => ({ id, label: v[st.lang] })), st.view === 'other' ? 'fur' : st.view, selectView);
   buildLooks();
   $('compare').classList.toggle('on', st.compare);
-  const look = (same) => C.LOOKS.find((l) => (l.id === st.look) === same)[st.lang];
+  const look = (same) => lookOf(same)[st.lang];
   $('tagL').textContent = look(true); $('tagR').textContent = st.view === 'other' ? look(false) : C.VIEWS[st.view][st.lang];
 }
 function buildPresets() {
@@ -191,9 +198,10 @@ function buildGaussSelects() {
   fill($('gcolour'), C.GAUSS_COLOURS, st.gcolour); fill($('gstyle'), C.GAUSS_STYLES, st.gstyle);
   $('gsize').value = st.gsize; $('gdens').value = st.gdens; $('gdens_v').textContent = `${Math.round(st.gdens * 100)}%`;
 }
-function buildQuality() {                 // how much of the fur is drawn; the resolution is chosen apart from it (buildLooks)
+function buildQuality() {                 // the picture's resolution and, apart from it, how much of the fur is drawn
   const t = T();
-  segment($('qualityseg'), [['auto', t.auto], ['4', t.qLow], ['2', t.qMed], ['0', t.qHigh]].map(([id, label]) => ({ id, label })), st.quality, (id) => {
+  segment($('resseg'), C.RESOLUTIONS.map((r) => ({ id: r.id, label: r[st.lang] })), st.res, (id) => { st.res = id; buildQuality(); afresh(); });
+  segment($('qualityseg'), [['auto', t.auto], ['6', t.qLowest], ['4', t.qLow], ['2', t.qMed], ['0', t.qHigh]].map(([id, label]) => ({ id, label })), st.quality, (id) => {
     st.quality = id; buildQuality(); afresh();
   });
 }
@@ -246,17 +254,59 @@ function buildTools() {
   hint.textContent = t ? t.hint[st.lang] : ''; hint.classList.toggle('show', !!t);
   $('cv').classList.toggle('grab', !st.tool);
 }
-const narrow = matchMedia('(max-width: 760px)'); narrow.addEventListener('change', () => { if (rnd) buildLooks(); });
-function buildLooks() {                 // what the fur shows; the environment and the texture belong to the mesh's look
+// The environment that lights the fur, or 'white'. Each look keeps its own; two looks side by side share the light of the
+// chosen one, so that they differ only in the texture (if that is white: the other's own).
+const lookOf = (same) => C.LOOKS.find((l) => (l.id === st.look) === same), envNow = () => (st.env[st.look] !== 'white' || !(st.compare && st.view === 'other') ? st.env[st.look] : st.env[lookOf(false).id]);
+// The animals: pictures with a ring round the one on screen. One that is chosen fetches its files first (about 250 MB; the browser keeps them, so
+// a second visit is quick); the animal on screen stays until then. Choosing that one again stops the download.
+let coming = null, changing = false;
+function buildPets() {
+  $('pets').style.display = C.PETS.length > 1 ? '' : 'none';
+  segment($('pets'), C.PETS.map((p) => ({ id: p.id, label: p[st.lang], picture: p.picture })), pet.id, (id) => { choosePet(C.PETS.find((p) => p.id === id)); buildPets(); }, { kind: 'ring' });
+  C.PETS.forEach((p, i) => {
+    const b = $('pets').children[i], c = coming?.pet === p && coming; b.classList.toggle('coming', !!c);
+    if (c) b.style.setProperty('--got', `${(100 * c.got).toFixed(1)}%`);
+    b.querySelector('span').textContent = c ? `${p[st.lang]} ${Math.floor(100 * c.got)}%` : p.failed ? T().petFailed : p[st.lang];
+  });
+}
+async function choosePet(p) {
+  if (changing || coming?.pet === p) return;
+  coming?.stop.abort(); coming = null; if (p === pet) return;
+  const c = coming = { pet: p, got: 0, stop: new AbortController() }; p.failed = false;
+  try {
+    const asset = await loadAsset(p, (got, total) => { if (coming === c) { c.got = Math.min(1, got / total); buildPets(); } }, c.stop.signal);
+    if (coming === c) await change(p, asset);
+  } catch (e) { if (coming === c) { console.error(e); p.failed = true; setTimeout(() => { p.failed = false; buildPets(); }, 5000); } }
+  if (coming === c) coming = null; buildPets();
+}
+// the next animal in the place of the one on screen, on a graphics device of its own: the old one is given back first, so there is room on a phone
+async function change(p, asset) {
+  const cv = $('cv'), old = rnd, still = document.createElement('canvas');
+  frame(performance.now(), true); still.id = 'still'; still.width = cv.width; still.height = cv.height; still.getContext('2d').drawImage(cv, 0, 0); cv.after(still);
+  changing = true; document.body.inert = true;
+  await new Promise((r) => setTimeout(r, 30));                               // the page shows 100 % before the work below holds it up
+  try {
+    old.onLost = null; old.freeWork?.terminate(); await old.device.queue.onSubmittedWorkDone(); old.device.destroy();
+    await show(await navigator.gpu.requestAdapter(), asset); pet = p;
+    const u = new URL(location.href); u.searchParams.set('pet', p.id); history.replaceState(null, '', u);
+    frame(performance.now(), true); await rnd.device.queue.onSubmittedWorkDone();
+  } catch (e) { complain(e); }
+  changing = false; document.body.inert = false; dirty = true;
+  still.classList.add('gone'); setTimeout(() => still.remove(), 500);
+}
+function buildLooks() {                 // what the fur shows, the environment that lights it, the texture
   const list = (L) => L.map((x) => ({ id: x.id, label: x[st.lang] }));
-  segment($('resseg'), C.RESOLUTIONS.map((r) => ({ id: r.id, label: (narrow.matches && r.short?.[st.lang]) || r[st.lang] })), st.res, (id) => { st.res = id; buildLooks(); afresh(); });
   segment($('lookseg'), list(C.LOOKS), !st.compare && st.view !== 'fur' ? null : st.look, selectLook);
   segment($('skinseg'), list(C.SKINS), st.skinName, (id) => { st.skinName = id; rnd.setSkin(id); buildLooks(); dirty = true; });
-  segment($('envs'), C.ENVS.map((e) => ({ id: e.id, label: e[st.lang], picture: `light/thumb_${e.id}.jpg` })), st.env, (id) => { st.env = id; buildLooks(); dirty = true; }, { kind: 'ring' });
+  const picture = (id) => `light/thumb_${id}.jpg`, envs = st.look === 'gauss' ? [C.WHITE, ...C.ENVS] : C.ENVS, env = st.env[st.look];
+  segment($('envs'), envs.map((e) => ({ id: e.id, label: e[st.lang], picture: picture(e.id) })), env, (id) => { st.env[st.look] = id; buildLooks(); dirty = true; }, { kind: 'ring' });
+  $('envname').textContent = envs.find((e) => e.id === env)[st.lang]; $('envpic').style.backgroundImage = `url(${picture(env)})`;
+  $('envpanel').classList.toggle('open', st.envOpen[st.look]); $('envhead').setAttribute('aria-expanded', st.envOpen[st.look]);
+  $('envrow').style.display = env === 'white' ? 'none' : 'flex';
   $('envturn').value = st.turn; $('envturn_v').textContent = `${st.turn}°`;
-  const lit = st.look === 'mesh' ? st.view === 'fur' || st.compare : st.compare && st.view === 'other';
-  $('envpanel').style.display = lit ? 'block' : 'none';
-  document.body.classList.toggle('lit', st.look === 'mesh' && (st.view === 'fur' || st.compare));
+  const fur = st.view === 'fur' || st.compare, textured = st.look === 'mesh' ? fur : st.compare && st.view === 'other';
+  $('envpanel').style.display = fur ? 'block' : 'none'; $('labpanel').style.display = textured ? 'block' : 'none';
+  document.body.classList.toggle('lit', fur && env !== 'white');
 }
 function selectLook(id) {
   st.look = id; if (!st.compare) st.view = 'fur';
@@ -316,7 +366,7 @@ function hitNow(maxAge) {
 }
 // the hand of the Stroke tool on the grass: where the pointer meets the ground, unless it is on the dog or turns the camera
 function handOnGrass(cam) {
-  const e = st.look === 'mesh' && rnd.lt && rnd.lt.envs[st.env];
+  const e = st.env[st.look] !== 'white' && rnd.lt && rnd.lt.envs[st.env[st.look]];
   if (st.tool !== 'stroke' || !tch.hover || tch.hit || tch.pressing || drag || !e || !e.blade) return null;
   const [px, py] = canvasPx(tch.hover), a = (px - rnd.W / 2) / (1.5 * rnd.H), b = (py - rnd.H / 2) / (1.5 * rnd.H);
   const d = cam.f.map((v, i) => v + a * cam.x[i] + b * cam.y[i]), t = (rnd.groundZ + 0.5 * e.blade - cam.pos[2]) / d[2];
@@ -420,8 +470,17 @@ function resetCamera() {
   orbit.fit(0.62, rnd.W, rnd.H, 1.5 * rnd.H);
   dirty = true;
 }
+// the undercoat's files (8 MB), fetched when it is first wanted
+async function loadUnder() {
+  const r = rnd, dir = r.dir; if (r.underAsked || !r.lt) return; r.underAsked = true;
+  const get = async (n) => (await fetch(`${dir}light/${n}?v=31`)).blob(), bmp = async (n) => createImageBitmap(await get(`under_${n}.webp`), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const names = ['hair', 'trained', ...Object.keys(r.lt.skins)], [shape, ...maps] = await Promise.all([get('under.bin').then((b) => b.arrayBuffer()), ...names.map(bmp)]);
+  if (r !== rnd) return;                                      // another animal by now
+  r.initUnder({ shape, ...Object.fromEntries(names.map((n, i) => [n, maps[i]])) }); dirty = true;
+}
 function sizeCanvas() {
-  const lvl = QUALITY[st.quality === 'auto' ? st.level : +st.quality];
+  let lvl = QUALITY[st.quality === 'auto' ? st.level : +st.quality];
+  if (lvl.under && !(rnd.under && st.body === 'fur')) { if (!rnd.under) loadUnder(); lvl = lvl.bare; }        // until its files are here
   const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * C.RESOLUTIONS.find((r) => r.id === st.res).scale;
   const cv = $('cv');
   rnd.resize(Math.max(64, Math.round(cv.clientWidth * dpr)), Math.max(64, Math.round(cv.clientHeight * dpr)));
@@ -435,31 +494,43 @@ async function main() {
   if (!navigator.gpu) { $('lmsg').textContent = T().noWebGPU; return; }
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) { $('lmsg').textContent = T().noWebGPU; return; }
-  const { manifest, files, light } = await loadAsset();
-  man = manifest;
-  $('lmsg').textContent = T().preparing;
-  try { rnd = await FurRenderer.create(adapter, man, files, $('cv')); }
-  catch (e) { $('lmsg').textContent = e.code === 'tooBig' ? T().tooBig(e.need, e.have) : String(e.message || e); return; }
+  try {
+    const asset = await loadAsset(pet, (got, total) => { $('lfill').style.width = `${(100 * got / total).toFixed(1)}%`;
+      $('lmsg').textContent = `${T().loading} ${(got / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`; });
+    $('lmsg').textContent = T().preparing;
+    st.motion = (C.MOTIONS.find((x) => x.id === qs.get('motion')) || C.MOTIONS.find((x) => x.id === st.motion)).id;
+    await show(adapter, asset);
+  } catch (e) { complain(e); return; }
+  wire();
+  $('loading').style.display = 'none';
+  requestAnimationFrame(loop);
+  window.fur = { get rnd() { return rnd; }, st, orbit, compareTips, bench, setTool, tch, setDirty: () => { dirty = true; } };     // for testing from the console
+}
+function complain(e) { console.error(e); $('loading').style.display = 'flex'; $('lmsg').textContent = e.code === 'tooBig' ? T().tooBig(e.need, e.have) : String(e.message || e); }
+// an animal's files onto the graphics card. What is chosen on the page holds for every animal; the view opens at its own best side
+async function show(adapter, { manifest, files, light, dir }) {
+  const preset = () => ({ wind: C.WIND, ...man.guides.params, ...man.presets.presets[st.preset] });
+  const was = man && preset(), own = was && Object.fromEntries(Object.entries(st.params).filter(([k, v]) => v !== was[k]));      // sliders that were moved
+  rnd = await FurRenderer.create(adapter, manifest, files, $('cv')); man = manifest; rnd.dir = dir;
   rnd.onLost = () => { $('loading').style.display = 'flex'; $('lmsg').textContent = T().deviceLost; };
-  rnd.initLight(light);
-  st.params = { wind: C.WIND, ...man.guides.params, ...man.presets.presets[st.preset] };
+  rnd.initLight(light); rnd.initShort(); if (rnd.lt) rnd.setSkin(st.skinName);
+  if (!$('repair').checked) rnd.applyRepair(false);
+  $('short').parentElement.style.display = rnd.short ? '' : 'none';
+  st.params = { ...preset(), ...own };
   rnd.setDynParams(st.params, st.flags);
   rnd.skin = { ...st.skin };
-  orbit = new Orbit();
+  st.selected = 0xffffffff; st.pickInfo = st.selInfo = st.strandErr = null; st.solo = false;
+  Object.assign(tch, { hit: null, pressing: false, lastW: null, lastAct: -1e9, lastGrass: -1e9, grass: null, wantDepth: false, pendingDown: null }); drag = pickReq = null;
+  orbit ||= new Orbit(); orbit.vyaw = orbit.vpitch = 0;
   rnd.onPick = (info) => { st.pickInfo = info; st.selected = info ? info.strand : 0xffffffff; st.selInfo = null; if (!info) st.solo = false; updateCard(); dirty = true; };
   rnd.onSel = (s) => { st.selInfo = s; updateCard(); };
   rnd.onDepth = onDepth;
   rnd.onStrandDyn = (err) => { if (err) { st.strandErr = err; rnd.setStrandMode(0); } buildStrandUI(); dirty = true; };
   rnd.setStrandMode(st.strandMode, st.sparams);
   if (rnd.sdError) rnd.onStrandDyn(rnd.sdError);            // compiled (and failed) before the callback was set
-  wire();
   applyLang();
-  const m = C.MOTIONS.find((x) => x.id === (qs.get('motion') || st.motion)) || C.MOTIONS[0];
-  st.motion = m.id; loadMotion(m); buildMotions();
-  sizeCanvas(); resetCamera(); st.yaw0 = orbit.yaw;
-  $('loading').style.display = 'none';
-  requestAnimationFrame(loop);
-  window.fur = { rnd, st, orbit, compareTips, bench, setTool, tch, setDirty: () => { dirty = true; } };     // for testing from the console
+  loadMotion(C.MOTIONS.find((x) => x.id === st.motion)); acc = 0;
+  sizeCanvas(); resetCamera(); st.yaw0 = orbit.yaw; afresh(); born = 0;
 }
 
 // interface preview without WebGPU (?ui=preview): the page, its panels and the tool cursors over a still of the dog
@@ -563,7 +634,7 @@ function wire() {
   $('compare').onclick = toggleCompare;
   $('statsbtn').onclick = () => { st.stats = !st.stats; updatePanels(); };
   $('stclose').onclick = () => { st.stats = false; updatePanels(); };
-  $('lang').onclick = () => { st.lang = st.lang === 'zh' ? 'en' : 'zh'; applyLang(); };
+  $('lang').onclick = () => { st.lang = st.lang === 'zh' ? 'en' : 'zh'; applyLang(); if ($('stD').textContent) drawnText(); };
   // full screen: hidden where the page may not use it (an embedded browser pane ignores the request); if a request is
   // refused or nothing happens within a second, the button goes away instead of staying dead
   if (!document.fullscreenEnabled) $('fs').style.display = 'none';
@@ -596,12 +667,14 @@ function wire() {
   $('skin').checked = st.skin.on;
   $('skin').onchange = () => { st.skin.on = $('skin').checked; applySkin(); };
   $('repair').onchange = () => { rnd.applyRepair($('repair').checked); dirty = true; };
+  $('short').onchange = () => { st.short = $('short').checked; dirty = true; };
+  $('envhead').onclick = () => { st.envOpen[st.look] = !st.envOpen[st.look]; buildLooks(); };
   $('envturn').oninput = () => { st.turn = +$('envturn').value; $('envturn_v').textContent = `${st.turn}°`; dirty = true; };
   $('follow').onchange = () => { st.follow = $('follow').checked; dirty = true; };
   window.addEventListener('resize', () => { dirty = true; if (st.toolPanel) buildTools(); });
   $('tpclose').onclick = () => { st.toolPanel = false; buildTools(); };
   window.addEventListener('keydown', (e) => {
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    if (changing || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
     const m = C.MOTIONS.find((x) => x.key === e.key);
     if (m) { selectMotion(m.id); return; }
     const k = e.key.toLowerCase();
@@ -627,9 +700,10 @@ function loop(now) {
   requestAnimationFrame(loop);
   ticks.push(now - seen); seen = now;
   if (ticks.length === 40) { tick = ticks.sort((a, b) => a - b)[10]; every = Math.max(1, Math.ceil(1000 / tick / 112)); ticks.length = 0; }
-  if (document.hidden) return;
+  if (document.hidden || changing) return;
   frame(now);
 }
+function drawnText() { $('stD').textContent = `${(rnd.drawn / 1e6).toFixed(2)} M ${T().uDrawnSuffix}`; }
 // one pass of the frame loop; force: draw now whatever changed (bench)
 function frame(now, force = false) {
   const spinning = orbit.step();
@@ -656,7 +730,7 @@ function frame(now, force = false) {
     const f = (fpsN / fpsT).toFixed(0);
     $('fpsv').textContent = `${f} fps · GPU ${rnd.gpuMs.toFixed(1)} ms · ${rnd.W}×${rnd.H}`;
     $('stF').textContent = `${f} fps`;
-    $('stD').textContent = `${(rnd.drawn / 1e6).toFixed(2)} M ${T().uDrawnSuffix}`;
+    drawnText();
     fpsN = 0; fpsT = 0;
   }
   const lvl = sizeCanvas();
@@ -671,10 +745,10 @@ function frame(now, force = false) {
     }
   }
   const camFn = (f) => orbit.pose(st.follow ? rnd.followOffset(f) : [0, 0, 0]);
-  const colourOf = (mesh) => (mesh ? C.VIEWS.fur.colour : C.VIEWS.other.colour), mesh = st.look === 'mesh' && !!rnd.lt;
-  const fur = { ...C.VIEWS.fur, colour: colourOf(mesh), body: st.body === 'fur' ? 1 : st.body === 'plain' ? 3 : 0, size: 1, lod: lvl.dens, merge: st.merge ?? (lvl.merge || 0) * H / 1000, wide: 1 / lvl.dens };
+  const env = rnd.lt ? envNow() : 'white', colourOf = (l) => (rnd.lt && st.env[l.id] !== 'white' ? l.lit : 0);
+  const fur = { ...C.VIEWS.fur, colour: colourOf(lookOf(true)), body: st.body === 'fur' ? 1 : st.body === 'plain' ? 3 : 0, size: 1, lod: lvl.dens, merge: st.merge ?? (lvl.merge || 0) * H / 1000, wide: lvl.wide || 1 / lvl.dens, short: st.short, under: st.under ?? lvl.under, hairs: st.hairs ?? lvl.hairs };
   const other = (id) => (id === 'gauss' ? { ...C.VIEWS.gauss, colour: st.gcolour, style: st.gstyle, size: st.gsize, lod: st.gdens }
-    : id === 'kernels' ? { ...C.VIEWS.kernels, size: 1, lod: 1 } : id === 'other' ? { ...fur, colour: colourOf(!mesh) } : fur);
+    : id === 'kernels' ? { ...C.VIEWS.kernels, size: 1, lod: 1 } : id === 'other' ? { ...fur, colour: colourOf(lookOf(false)) } : fur);
   const sides = st.compare ? [{ ...fur, x0: 0, x1: st.split * W }, { ...other(st.view), x0: st.split * W, x1: W }]
     : [{ ...other(st.view), x0: 0, x1: W }];
   const pick = pickReq; pickReq = null;
@@ -686,9 +760,10 @@ function frame(now, force = false) {
   } else tch.holdAcc = 0;
   const sec = now - tch.lastGrass < 4000 ? acc : 0; acc = 0; tch.grass = handOnGrass(camFn(target));
   rnd.setTouch(touchUniform(1 / (man.guides.fps * man.guides.substeps)));
-  if (rnd.lt) {
-    const e = rnd.lt.envs[st.env];                  // the map stands so that its brightest patch comes from e.side at first
-    rnd.setEnv(st.env, st.yaw0 + (e.side + st.turn) * Math.PI / 180 + 2 * Math.PI * e.u);
+  if (env !== 'white') {
+    const e = rnd.lt.envs[env];                  // the map stands so that its brightest patch comes from e.side at first
+    rnd.lt.level[env] = C.ENVS.find((x) => x.id === env).level; rnd.lt.lift = C.LOOKS.map((l) => l.lift);
+    rnd.setEnv(env, st.yaw0 + (e.side + st.turn) * Math.PI / 180 + 2 * Math.PI * e.u);
   }
   const depthAt = st.tool === 'stroke' && tch.hover ? canvasPx(tch.hover) : null;
   rnd.render({ target, thin: lvl.thin, hand: tch.grass, sec, dynOn: st.dyn, shOn: st.shOn, camFn, fy: 1.5 * H, dist: orbit.dist, sides, pick, hold, depthAt,
@@ -702,7 +777,7 @@ function frame(now, force = false) {
   if (st.quality === 'auto' && !force && now - born > 1500 && rnd.gpuMs > 0) {
     const g = rnd.gpuMs;
     slow = g > 20 ? slow + 1 : 0; quick = g < 17 ? quick + 1 : 0;
-    if (slow > (g > 60 ? 5 : 12) && st.level < QUALITY.length - 1) {
+    if (slow > (g > 60 ? 5 : 12) && st.level < 4) {
       st.level += g > 60 && st.level < 3 ? 2 : 1; slow = quick = 0; rnd.gpuMs = 0;
       retryAt = now + retryGap; retryGap = Math.min(2 * retryGap, 300000);
     } else if (quick > 100 && st.level > 1 && now > retryAt) { st.level--; slow = quick = 0; rnd.gpuMs = 0; }

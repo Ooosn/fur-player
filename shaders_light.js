@@ -1,7 +1,8 @@
 // The body's texture and light on the fur (28 Dec): the mesh gives the hairs their colour and their light, as it already
 // gives them their motion. Derived from the v24 strand pass (shaders_infra.js) and the v23 body pass (shaders.js), whose
 // skinning, bending and projection stay as they are.
-//  - Colour: every hair takes the texture's colour at its root (hairs.bin: place in the texture, skin normal, coat height).
+//  - Colour: four along every hair (coat.bin, tools/coat_colour.py), so that stripes finer than a hair is long stay; a recoloured coat
+//    takes the texture's colour at the root and keeps how light and dark the hair runs. hairs.bin: place in the texture, skin normal, coat height.
 //  - Light map: the body and a quarter of the hairs seen from the light, 1024 x 1024, as (how much fur, its mean depth,
 //    body or not, body depth). Light dies with the depth below the first fur it meets.
 //  - Per Gaussian: a coat normal between the skin's normal and the hair's own, two hair highlights, darker towards the skin.
@@ -9,13 +10,15 @@
 //  - All light comes from an environment map (tools/envs.py): its brightest patch is kept apart so that it casts the shadow,
 //    the rest is nine spherical-harmonic coefficients; the hairs also mirror a blurred copy of the map.
 //  - The map is the backdrop; its ground takes the shadow of the light map.
-import { BODY, FRAME_STRUCT, STRAND_STRIDE, STRANDS } from './shaders.js?v=48';
-import { STRANDS2 } from './shaders_infra.js?v=48';
+import { BODY, FRAME_STRUCT, STRAND_STRIDE, STRANDS } from './shaders.js?v=56';
+import { STRANDS2 } from './shaders_infra.js?v=56';
 
 export const LMAP = 1024;                // light map, texels per side
 export const LIT = 9;                    // colour mode of the texture and the light
+export const OWN = 10;                   // the same light on the Gaussians' own trained colours, without the texture
 const SHARE = 4;                         // one hair in so many casts the shadow
-export const LIGHT_BYTES = 400;
+export const LIGHT_BYTES = 544;
+export const COAT = 4;                   // colours along a hair
 
 function must(s, from, to) {
   if (!s.includes(from)) throw new Error(`shader patch target missing: ${from.slice(0, 80)}`);
@@ -26,11 +29,12 @@ export const LIGHT_STRUCT = /* wgsl */`
 struct Light {
   view: mat4x4<f32>,            // world -> light map: x, y in 0..1, z metres along the light from the animal's middle
   dir: vec4<f32>,               // towards the light; w: half the side of the map (m)
-  look: vec4<f32>,              // gloss of the coat, width of the shadow's edge per metre, -, how fast light dies in the coat (m)
+  look: vec4<f32>,              // gloss of the coat, width of the shadow's edge per metre, height of the animal's middle (m), how fast light dies in the coat (m)
   key: vec4<f32>,               // the map's brightest patch: its light; w: its share of the light on the ground
   turn: vec4<f32>,              // cos and sin of the map's turn, the turn in rounds; w: strength of the ground's grain
-  sh: array<vec4<f32>, 9>,      // the light of the rest of the map (spherical harmonics, irradiance / pi); w of the first: height of the grass (m), 0 = none
+  sh: array<vec4<f32>, 9>,      // the light of the rest of the map (spherical harmonics, irradiance / pi); w of the first: height of the grass (m), 0 = none; of the second: the hairs' colours, 0 the texture's at the root, 1 their own, 2 the texture's with their own light and dark; of the third and fourth: what the light on the trained colours and on the texture is multiplied by, of the eighth: the share of the sun that casts shadows on the animal; of the last: the least light on it (fill) (renderer.js, writeLight)
   eye: array<vec4<f32>, 8>,     // for each eye: its disc (centre at rest, radius) and the photograph's camera (3 rows)
+  air: array<vec4<f32>, 9>,     // sh with most of the sun spread into it, for the animal
 };
 fn lin3(c: vec3<f32>) -> vec3<f32> { return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045)); }
 fn srgb3(c: vec3<f32>) -> vec3<f32> { return select(1.055 * pow(max(c, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308)); }
@@ -60,8 +64,104 @@ fn around(w: vec3<f32>) -> vec3<f32> {
     + L.sh[6].xyz * 0.315392 * (3.0 * n.z * n.z - 1.0) + L.sh[8].xyz * 0.546274 * (n.x * n.x - n.y * n.y);
   return max(c, vec3<f32>(0.0));
 }
+// The same on the animal. What the ground throws back from below keeps its strength but little of its tint: the eye takes the animal's own
+// colours as they are, and all of the grass's green made white and grey fur green under the chin, the nose and in the ears.
+fn plain(c: vec3<f32>, z: f32) -> vec3<f32> { return mix(c, vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722))), 0.85 * (1.0 - smoothstep(-0.35, 0.6, z))); }
+// The light at a place of the coat, everything but the sun's hard part: the surroundings as seen from there, with what the animal's own fur and the
+// shaded ground send back, several times over (tools/bounce.py). p, q: how it depends on the direction the light comes from (the vertex's two texels),
+// M: the rows of the body's turn there. L.air holds the map's light and most of the sun's, spread wide (renderer.js, writeLight). White gives 1 everywhere.
+fn air_(p: vec4<f32>, q: vec4<f32>, M: mat3x3<f32>) -> vec3<f32> {
+  let x = L.turn.x * M[0] + L.turn.y * M[1]; let y = L.turn.x * M[1] - L.turn.y * M[0]; let z = M[2];
+  let a = 1.5 * vec3<f32>(dot(x, p.xyz), dot(y, p.xyz), dot(z, p.xyz));
+  let B = mat3x3<f32>(vec3<f32>(p.w, q.y, q.w), vec3<f32>(q.y, q.x, q.z), vec3<f32>(q.w, q.z, -p.w - q.x));
+  let bx = 1.5 * (B * x); let by = 1.5 * (B * y); let bz = 1.5 * (B * z);
+  let c = L.air[0].xyz * 0.282095 + 0.488603 * (L.air[1].xyz * a.y + L.air[2].xyz * a.z + L.air[3].xyz * a.x)
+    + 1.092548 * (L.air[4].xyz * dot(x, by) + L.air[5].xyz * dot(y, bz) + L.air[7].xyz * dot(x, bz))
+    + L.air[6].xyz * 0.946175 * dot(z, bz) + L.air[8].xyz * 0.546274 * (dot(x, bx) - dot(y, by));
+  return plain(max(c, vec3<f32>(0.0)), a.z);
+}
+fn sunon() -> vec3<f32> { return L.key.rgb * L.sh[7].w; }      // the part of the sun that casts shadows
+// White lies under every environment: where the light c (times k: White = 1) is weaker than L.sh[8].w, this much white light is added, so that a side
+// turned away from the sun is in shade but not dark. The lit side keeps its light.
+var<private> more: f32 = 0.0;      // and so much more on the head: a soft light on the face, as for a portrait
+fn fill(c: vec3<f32>, k: f32) -> f32 {
+  let d = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)) * k - L.sh[8].w - more * L.air[0].w; return 0.5 * (sqrt(d * d + 0.02) - d) / k;
+}
 // what the screen shows of a linear colour: a soft shoulder above .45 (tools/envs.py uses the same for the picture)
 fn shown(c: vec3<f32>) -> vec3<f32> { return srgb3(select(0.45 + 0.55 * (1.0 - exp(-(c - 0.45) / 0.55)), max(c, vec3<f32>(0.0)), c < vec3<f32>(0.45))); }
+// The way back: the linear colour that shown() turns into this one. The trained colours are what the fur looks like under White, an even light
+// of strength 1 from every side; so white fur stays white under a light of the same strength.
+fn trained_(c: vec3<f32>) -> vec3<f32> { let l = lin3(c); return select(0.45 - 0.55 * log(max(1.0 - (l - 0.45) / 0.55, vec3<f32>(0.03))), l, l < vec3<f32>(0.45)); }
+`;
+
+// The light on a hair (linear): its colour, the skin's normal, its direction, towards the eye, how deep it lies in the coat,
+// how open its root stands, its own chance, the direct light left there and how much it shines at the outline (1).
+// Also the undercoat's (under.js), which has no outline of its own.
+// The trained colours hold the shade inside the coat already, as White shows it: there the light only takes White's place.
+const SEEN = /* wgsl */`
+@group(0) @binding(20) var seen: texture_2d<f32>;
+fn air_at(v: u32, M: mat3x3<f32>) -> vec3<f32> { let i = vec2<u32>(2u * (v & 255u), v >> 8u); return air_(textureLoad(seen, i, 0), textureLoad(seen, i + vec2<u32>(1u, 0u), 0), M); }
+`;
+export const FURLIGHT = SEEN + /* wgsl */`
+var<private> air: vec3<f32>;      // the light here (air_at), set before furlight
+// the light of the open surroundings, the spread sun with it, on a surface that faces w
+fn facing(w: vec3<f32>) -> f32 {
+  let n = inmap(w); let k = vec3<f32>(0.2126, 0.7152, 0.0722);
+  return max(dot(L.air[0].xyz, k) * 0.282095 + 0.488603 * (dot(L.air[1].xyz, k) * n.y + dot(L.air[2].xyz, k) * n.z + dot(L.air[3].xyz, k) * n.x)
+    + 1.092548 * (dot(L.air[4].xyz, k) * n.x * n.y + dot(L.air[5].xyz, k) * n.y * n.z + dot(L.air[7].xyz, k) * n.x * n.z)
+    + dot(L.air[6].xyz, k) * 0.315392 * (3.0 * n.z * n.z - 1.0) + dot(L.air[8].xyz, k) * 0.546274 * (n.x * n.x - n.y * n.y), 1e-4);
+}
+fn furlight(albedo: vec3<f32>, nw: vec3<f32>, dirw: vec3<f32>, vw: vec3<f32>, inner: f32, open: f32, chance: f32, light: f32, edge: f32) -> vec3<f32> {
+  var across = nw - dot(nw, dirw) * dirw;                      // the hair's side that looks away from the skin
+  let al = length(across);
+  across = select(nw, across / max(al, 1e-4), al > 0.05);
+  let hn = normalize(mix(nw, across, 0.65));
+  // air is the light on a patch of skin; each hair of it faces its own way and lies more or less deep behind others: light and dark from hair to hair
+  let ours = F.colour_mode == ${OWN}u;
+  let tl = dot(dirw, L.dir.xyz);
+  let own = clamp(facing(hn) / facing(nw), 0.4, 1.8) * mix(1.0, 1.27 * sqrt(max(1.0 - tl * tl, 0.0)), L.sh[6].w) * mix(1.0, 1.3 * inner, select(0.0, L.sh[4].w, ours));
+  let sky = air * own;
+  let nl = dot(hn, L.dir.xyz);
+  let sun = max((nl + 0.35) / 1.35, 0.0) * light * select((0.5 + 0.5 * inner) * mix(1.0, open, 0.35), 1.0, ours);
+  var c = albedo * ((sky + fill(sky + sunon() * sun, select(L.sh[3].w, L.sh[2].w, ours))) * select(inner * open, 1.0, ours) + sunon() * sun);
+  // two highlights along the hair: a white one on its surface, a coloured one from inside it
+  let hv = normalize(vw + L.dir.xyz);
+  let sparkle = exp(0.9 * chance - 0.4) * clamp(nl * 3.0, 0.0, 1.0) * light;
+  let a1 = dot(normalize(dirw - 0.10 * hn), hv) / 0.10;
+  let a2 = dot(normalize(dirw + 0.10 * hn), hv) / 0.25;
+  let grey = (albedo.r + albedo.g + albedo.b) / 3.0;
+  // the map mirrored along the hair (the way it reflects towards the eye, on the side away from the skin)
+  let tv = dot(dirw, vw);
+  let away = normalize(sqrt(max(1.0 - tv * tv, 0.0)) * across - tv * dirw);
+  let mirror = plain(textureSampleLevel(gloss, round_, mapuv(away), 0.0).rgb, away.z);
+  let rim = pow(1.0 - abs(dot(hn, vw)), 3.0);
+  c += L.look.x * mirror * open * inner * (0.012 + 0.05 * edge * rim + 0.10 * albedo) * exp(0.5 * chance - 0.12);
+  c += L.key.rgb * L.sh[5].w * sparkle * (0.045 * exp(-0.5 * a1 * a1) * (0.1 + grey) + 0.62 * exp(-0.5 * a2 * a2) * albedo);
+  return c * exp(0.05 * chance) * select(L.sh[3].w, L.sh[2].w, ours);
+}
+`;
+// needs F and bodyz (the body's depth on the screen)
+export const OPENNESS = /* wgsl */`
+// how open the root stands: nearer parts of the body around it on the screen take ambient light away
+fn openness(p: vec3<f32>, turn: f32) -> f32 {
+  let t = (F.view * vec4<f32>(p, 1.0)).xyz;
+  if (t.z < F.sortz.z) { return 1.0; }
+  let at = vec2<f32>(F.intr.x * t.x / t.z + F.intr.z, F.intr.y * t.y / t.z + F.intr.w);
+  let size = vec2<i32>(textureDimensions(bodyz));
+  const RAD = 0.055;
+  let px = RAD * F.intr.x / t.z;
+  var shut = 0.0;
+  for (var i = 0; i < 12; i++) {
+    let k = f32(i);
+    let a = k * 2.39996 + turn;
+    let q = vec2<i32>(at + sqrt((k + 0.5) / 12.0) * px * vec2<f32>(cos(a), sin(a)));
+    if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) { continue; }
+    let rise = (t.z - textureLoad(bodyz, q, 0).x) / RAD;
+    let over = max(rise - 1.0, 0.0);
+    shut += clamp(rise - 0.12, 0.0, 1.0) / (1.0 + 3.0 * over * over);
+  }
+  return 1.0 - 0.6 * shut / 12.0;
+}
 `;
 
 // the ground under the dog, shared with the grass (grass.js); needs F, L, lightmap and smooth_
@@ -112,8 +212,35 @@ fn ground_light(p: vec3<f32>, taps: i32) -> vec2<f32> {
 }
 `;
 
+// Loose hairs over the undercoat (F.pick_x > 0, under.js): more of them at the outline and where the coat is long. A hair
+// comes in thin and grows to its full width as the view turns, so none pops up.
+// The head (`face`, shaders_infra.js) keeps all its hairs.
+const loose = (t) => must(must(must(must(must(t, '  // the whole strand cannot reach the screen', /* wgsl */`  var thick = 1.0;
+  if (F.pick_x > 0.0 && !isSel) {
+    let hd = textureLoad(hairs, vec2<u32>(r & 1023u, r >> 10u), 0);
+    let nv = dot(normalize(rmul(M, oct_un(hd.y))), normalize(F.cam.xyz - P));
+    let edge = (1.0 - smoothstep(0.10, 0.50, nv)) * smoothstep(-0.50, -0.20, nv);
+    let share = smoothstep(-0.50, -0.20, nv) * (1.25 * face + F.pick_x * (1.0 + F.pick_y * edge + 4.0 * smoothstep(0.025, 0.070, bitcast<f32>(sdata[sb + 29u]))));
+    let luck = f32(hash32(r ^ 0x9e3779b9u)) * (1.0 / 4294967296.0);
+    if (luck >= share) { cull(g0, g0 + cnt); return; }
+    thick = smoothstep(0.0, 0.2, 1.0 - luck / share);
+  }
+  // the whole strand cannot reach the screen`), 'wide *= mix(', 'wide *= thick * mix('),
+  // most hairs can never be chosen, whatever the view: out before their pose is worked out
+  '>= mix(F.lod, 1.0, face) && !isSel)', '>= select(mix(F.lod, 1.0, face), F.pick_x * (1.0 + F.pick_y + 4.0 * smoothstep(0.025, 0.070, bitcast<f32>(sdata[sb + 29u]))), F.pick_x > 0.0) && !isSel && (F.pick_x <= 0.0 || face == 0.0))'),
+  // a piece that begins under the undercoat and comes out of it is kept; its hidden part is cut off per pixel (under.js)
+  'if (t.z > md + F.abs_tol + abs(t.z) * F.rel_tol) {', 'if (t.z > md + F.abs_tol + abs(t.z) * F.rel_tol && (F.pick_x <= 0.0 || (sunk(m - rmul(M, 0.5 * ch)) && sunk(m + rmul(M, 0.5 * ch))))) {'),
+  'fn cull(g0: u32', /* wgsl */`fn sunk(p: vec3<f32>) -> bool {
+  let t = (F.view * vec4<f32>(p, 1.0)).xyz; let size = vec2<i32>(textureDimensions(bodyz));
+  let at = vec2<i32>(i32(F.intr.x * t.x / t.z + F.intr.z), i32(F.intr.y * t.y / t.z + F.intr.w));
+  return t.z > F.sortz.z && at.x >= 0 && at.y >= 0 && at.x < size.x && at.y < size.y && t.z > textureLoad(bodyz, at, 0).x + F.abs_tol;
+}
+fn cull(g0: u32`);
+export const OCT = LIGHT_STRUCT.slice(LIGHT_STRUCT.indexOf('fn oct_un'), LIGHT_STRUCT.indexOf('// light left at depth z'));
+export const STRANDS_OUTER = loose(must(STRANDS2, 'fn cull(g0: u32', OCT + '@group(0) @binding(11) var hairs: texture_2d<u32>;\nfn cull(g0: u32'));
+
 // ------------------------------------------------------------------------------------------------ the strand pass, lit
-let s = STRANDS2;
+let s = loose(STRANDS2);
 s = must(s, 'fn cull(g0: u32', LIGHT_STRUCT + /* wgsl */`
 @group(0) @binding(10) var<uniform> L: Light;
 @group(0) @binding(11) var hairs: texture_2d<u32>;
@@ -121,75 +248,60 @@ s = must(s, 'fn cull(g0: u32', LIGHT_STRUCT + /* wgsl */`
 @group(0) @binding(13) var lightmap: texture_2d<f32>;
 @group(0) @binding(16) var gloss: texture_2d<f32>;
 @group(0) @binding(17) var round_: sampler;
-// how open the root stands: nearer parts of the body around it on the screen take ambient light away
-fn openness(p: vec3<f32>, r: u32) -> f32 {
-  let t = (F.view * vec4<f32>(p, 1.0)).xyz;
-  if (t.z < F.sortz.z) { return 1.0; }
-  let at = vec2<f32>(F.intr.x * t.x / t.z + F.intr.z, F.intr.y * t.y / t.z + F.intr.w);
-  let size = vec2<i32>(textureDimensions(bodyz));
-  const RAD = 0.055;
-  let px = RAD * F.intr.x / t.z;
-  let turn = f32(hash32(r) & 1023u) * (6.2832 / 1024.0);
-  var shut = 0.0;
-  for (var i = 0; i < 12; i++) {
-    let k = f32(i);
-    let a = k * 2.39996 + turn;
-    let q = vec2<i32>(at + sqrt((k + 0.5) / 12.0) * px * vec2<f32>(cos(a), sin(a)));
-    if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) { continue; }
-    let rise = (t.z - textureLoad(bodyz, q, 0).x) / RAD;
-    let over = max(rise - 1.0, 0.0);
-    shut += clamp(rise - 0.12, 0.0, 1.0) / (1.0 + 3.0 * over * over);
+@group(0) @binding(19) var coat: texture_2d<f32>;
+` + OPENNESS + FURLIGHT + /* wgsl */`
+var<private> run: array<vec3<f32>, ${COAT}>;                     // this hair's colours, from the root to the tip
+fn run_from(r: u32, root: vec3<f32>) {
+  if (L.sh[1].w == 0.0) { for (var k = 0u; k < ${COAT}u; k++) { run[k] = root; } return; }
+  var mean = 0.0;
+  for (var k = 0u; k < ${COAT}u; k++) {
+    run[k] = lin3(textureLoad(coat, vec2<u32>((r & 1023u) * ${COAT}u + k, r >> 10u), 0).rgb); mean += dot(run[k], vec3<f32>(0.2126, 0.7152, 0.0722)) / ${COAT}.0;
   }
-  return 1.0 - 0.6 * shut / 12.0;
+  if (L.sh[1].w > 1.5) { for (var k = 0u; k < ${COAT}u; k++) { run[k] = root * clamp((dot(run[k], vec3<f32>(0.2126, 0.7152, 0.0722)) + 0.01) / (mean + 0.01), 0.4, 2.0); } }
 }
+fn run_at(u: f32) -> vec3<f32> { let t = clamp(u * ${COAT}.0 - 0.5, 0.0, ${COAT - 1}.0); let k = u32(t); return mix(run[k], run[min(k + 1u, ${COAT - 1}u)], t - f32(k)); }
 fn cull(g0: u32`);
-s = must(s, 'if (F.sh_on == 1u) {', `if (F.sh_on == 1u && F.colour_mode != ${LIT}u) {`);
+s = must(s, 'if (F.sh_on == 1u) {', `if (F.sh_on == 1u && F.colour_mode != ${LIT}u) {`);      // OWN: for the eyes
 s = must(s, `  var pos = vec3<f32>(0.0);
   let k0 = key0();`, /* wgsl */`  // this hair's colour, skin normal, coat height and openness
-  let lit = F.colour_mode == ${LIT}u;
+  let ours = F.colour_mode == ${OWN}u; let lit = F.colour_mode == ${LIT}u || ours;
   var albedo = vec3<f32>(0.0); var nrest = vec3<f32>(0.0); var nw = vec3<f32>(0.0);
-  var tall = 1.0; var chance = 0.0; var open = 1.0;
+  var tall = 1.0; var chance = 0.0; var open = 1.0; var oneye = false;
   if (lit) {
     let hd = textureLoad(hairs, vec2<u32>(r & 1023u, r >> 10u), 0);
-    if ((hd.z >> 31u) == 1u && !isSel) { cull(g0, g0 + cnt); return; }          // rooted on an eye: not drawn
+    oneye = (hd.z >> 31u) == 1u;
+    if (oneye && !ours && !isSel) { cull(g0, g0 + cnt); return; }          // rooted on an eye: the texture's eye is a photograph on the mesh
     let size = vec2<f32>(textureDimensions(skin));
     let at = min(vec2<u32>(vec2<f32>(f32(hd.x & 0xffffu), f32(hd.x >> 16u)) / 65535.0 * size), vec2<u32>(size) - 1u);
-    albedo = lin3(textureLoad(skin, at, 0).rgb);
+    if (!ours) { albedo = lin3(textureLoad(skin, at, 0).rgb); run_from(r, albedo); }
     nrest = oct_un(hd.y); nw = normalize(rmul(M, nrest));
     tall = unpack2x16float(hd.z & 0xffffu).x;
     chance = (f32((hd.z >> 16u) & 0x7fffu) - 64.0) / 31.0;
-    open = openness(P, r);
+    open = openness(P, f32(hash32(r) & 1023u) * (6.2832 / 1024.0));
+    air = air_at(hd.w, M); more = head;
   }
   var pos = vec3<f32>(0.0);
   let k0 = key0();`);
-s = must(s, '      default: {}\n    }\n    if (F.highlight', /* wgsl */`      case ${LIT}u: {
+// The trained colours hold the light and dark of the tufts as an even light shows it (White). A light from one side makes more of it: a piece darker than the
+// coat around it (tint.bin) gets darker, a lighter one lighter, by as much as the light is directed.
+s = must(s, '@compute', `fn tufts(c: vec3<f32>, sb: u32) -> vec3<f32> {
+  let k = vec3<f32>(0.2126, 0.7152, 0.0722); let coat = dot(trained_(unpack4x8unorm(sdata[sb + 1u] >> 8u).xyz), k); let head = f32(sdata[sb + 31u] & 255u) / 255.0;
+  return c * pow(clamp((dot(c, k) + 0.01) / (coat + 0.01), 0.4, 1.8), L.air[1].w * (1.0 - 0.7 * head));
+}
+@compute`);
+s = must(s, '      default: {}\n    }\n    if (F.highlight', /* wgsl */`      case ${LIT}u, ${OWN}u: {
         let vw = normalize(F.cam.xyz - m);
-        var across = nw - dot(nw, dirw) * dirw;                      // the hair's side that looks away from the skin
-        let al = length(across);
-        across = select(nw, across / max(al, 1e-4), al > 0.05);
-        let hn = normalize(mix(nw, across, 0.65));
         let height = clamp(dot(mid, nrest) / tall, 0.0, 1.0);
         let along = (f32(i) + 0.5) / f32(cnt);
         let inner = exp(-1.3 * (1.0 - max(height, 0.75 * along)));
         let lp = (L.view * vec4<f32>(m, 1.0)).xyz;
         let lm = textureLoad(lightmap, clamp(vec2<i32>(lp.xy * ${LMAP}.0), vec2<i32>(0), vec2<i32>(${LMAP - 1})), 0);
         let light = reach(lm, lp.z);
-        let nl = dot(hn, L.dir.xyz);
-        let sun = max((nl + 0.35) / 1.35, 0.0) * light * (0.5 + 0.5 * inner);
-        var c = albedo * (around(hn) * inner * open + L.key.rgb * sun * mix(1.0, open, 0.35));
-        // two highlights along the hair: a white one on its surface, a coloured one from inside it
-        let hv = normalize(vw + L.dir.xyz);
-        let sparkle = exp(0.9 * chance - 0.4) * clamp(nl * 3.0, 0.0, 1.0) * light;
-        let a1 = dot(normalize(dirw - 0.10 * hn), hv) / 0.10;
-        let a2 = dot(normalize(dirw + 0.10 * hn), hv) / 0.25;
-        let grey = (albedo.r + albedo.g + albedo.b) / 3.0;
-        // the map mirrored along the hair (the way it reflects towards the eye, on the side away from the skin)
-        let tv = dot(dirw, vw);
-        let mirror = textureSampleLevel(gloss, round_, mapuv(normalize(sqrt(max(1.0 - tv * tv, 0.0)) * across - tv * dirw)), 0.0).rgb;
-        let rim = pow(1.0 - abs(dot(hn, vw)), 3.0);
-        c += L.look.x * mirror * open * inner * (0.012 + 0.05 * rim + 0.10 * albedo) * exp(0.5 * chance - 0.12);
-        c += L.key.rgb * sparkle * (0.045 * exp(-0.5 * a1 * a1) * (0.1 + grey) + 0.62 * exp(-0.5 * a2 * a2) * albedo);
-        col = shown(c * exp(0.05 * chance));
+        if (ours) { albedo = tufts(trained_(min(base * (1.0 + sbyte(sdata[sb + 26u], 3u) / 127.0), vec3<f32>(1.0))), sb); } else { albedo = run_at(along); }
+        if (oneye) {                                                     // its trained picture, and the map mirrored in it
+          let on = air + sunon() * max((dot(nw, L.dir.xyz) + 0.35) / 1.35, 0.0) * light;
+          col = shown(trained_(col) * (0.35 + 0.65 * L.sh[2].w * (on + fill(on, L.sh[2].w))) + 0.03 * textureSampleLevel(gloss, round_, mapuv(reflect(-vw, nw)), 0.0).rgb);
+        } else { col = shown(furlight(albedo, nw, dirw, vw, inner, open, chance, light, 1.0)); }
       }
       default: {}
     }
@@ -299,32 +411,31 @@ let b = must(bodyHead, '@group(0) @binding(5) var<storage, read> brgb: array<u32
 @group(0) @binding(15) var eyes: texture_2d<f32>;
 @group(0) @binding(16) var gloss: texture_2d<f32>;
 @group(0) @binding(17) var round_: sampler;`);
-export const BODY_LIT = b + LIGHT_STRUCT + /* wgsl */`
-fn turned(v: u32) -> vec3<f32> {
-  let q = oct_un(bn[v]);
+export const BODY_LIT = b + LIGHT_STRUCT + SEEN + /* wgsl */`
+fn turned(v: u32) -> mat3x3<f32> {
   let b = 6u * v;
-  var n = vec3<f32>(0.0);
+  var M = mat3x3<f32>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
   let ws = array<u32, 4>(bj[b + 2u], bj[b + 3u], bj[b + 4u], bj[b + 5u]);
   for (var i = 0u; i < 8u; i++) {
     let id = select(byte(bj[b + 1u], i - 4u), byte(bj[b], i), i < 4u);
     let w = unorm16(ws[i / 2u], i % 2u);
-    if (w > 0.0) { n += w * rmul(jrot(F.slot, id), q); }
+    if (w > 0.0) { let A = jrot(F.slot, id); M[0] += w * A[0]; M[1] += w * A[1]; M[2] += w * A[2]; }
   }
-  return normalize(n);
+  return M;
 }
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) z: f32, @location(1) uv: vec2<f32>, @location(2) n: vec3<f32>,
-              @location(3) p: vec3<f32>, @location(4) rest: vec3<f32> };
+              @location(3) p: vec3<f32>, @location(4) rest: vec3<f32>, @location(5) air: vec3<f32> };
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> VOut {
   let v = bf[vi];
-  let p = skinned(v);
+  let p = skinned(v); let M = turned(v);
   let t = (F.view * vec4<f32>(p, 1.0)).xyz;
   var o: VOut;
   let n = F.sortz.z; let f = F.sortz.w;
   o.pos = vec4<f32>((2.0 * F.intr.x * F.vp.z) * t.x + (2.0 * F.intr.z * F.vp.z - 1.0) * t.z,
                     -(2.0 * F.intr.y * F.vp.w) * t.y - (2.0 * F.intr.w * F.vp.w - 1.0) * t.z,
                     f / (f - n) * (t.z - n), t.z);
-  o.z = t.z; o.n = turned(v); o.p = p;
+  o.z = t.z; o.n = normalize(rmul(M, oct_un(bn[v]))); o.p = p; o.air = air_at(v, M);
   o.uv = vec2<f32>(f32(corner[vi] & 0xffffu), f32(corner[vi] >> 16u)) / 65535.0;
   o.rest = vec3<f32>(bv[3u * v], bv[3u * v + 1u], bv[3u * v + 2u]);
   return o;
@@ -336,7 +447,7 @@ fn fs(v: VOut) -> FOut {
   let q = (L.view * vec4<f32>(v.p, 1.0)).xyz;
   let light = reach(textureSampleLevel(lightmap, smooth_, q.xy, 0.0), q.z);
   let sun = max((dot(n, L.dir.xyz) + 0.35) / 1.35, 0.0) * light;
-  let shade = around(n) + L.key.rgb * sun;
+  let on = v.air + sunon() * sun; let shade = (on + fill(on, L.sh[3].w)) * L.sh[3].w;
   var c = lin3(textureSampleLevel(skin, smooth_, v.uv, 0.0).rgb) * shade * 0.6;           // skin between the hairs
   for (var i = 0u; i < 2u; i++) {                                                        // the eyes: a photograph on the mesh
     let d = L.eye[4u * i];
@@ -354,6 +465,14 @@ fn fs(v: VOut) -> FOut {
   return o;
 }
 `;
+
+// the same with the body's own trained colours (one per face); the eyes are Gaussians then
+let o = must(BODY_LIT, 'var<storage, read> corner: array<u32>;', 'var<storage, read> brgb: array<u32>;');
+o = must(o, '@location(1) uv: vec2<f32>', '@location(1) own: vec3<f32>');
+o = must(o, 'o.uv = vec2<f32>(f32(corner[vi] & 0xffffu), f32(corner[vi] >> 16u)) / 65535.0;', 'let k = brgb[vi / 3u]; o.own = vec3<f32>(f32(k & 255u), f32((k >> 8u) & 255u), f32((k >> 16u) & 255u)) / 255.0;');
+o = must(o, o.slice(o.indexOf('  var c = lin3(textureSampleLevel(skin'), o.indexOf('  var o: FOut;')), '  let c = trained_(v.own) * shade;\n');
+o = must(o, '(on + fill(on, L.sh[3].w)) * L.sh[3].w;', '(on + fill(on, L.sh[2].w)) * L.sh[2].w;');
+export const BODY_OWN = o;
 
 // ------------------------------------------------------------------------------------------------ the environment behind the animal
 // The map itself as the backdrop. Below the horizon it is the ground: its colour from the map, a fine grain fixed to the

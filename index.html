@@ -6,7 +6,7 @@
 <title>Fur player</title>
 <meta name="robots" content="noindex, nofollow">
 <link rel="icon" type="image/png" href="assets/favicon.png">
-<link rel="stylesheet" href="style.css?v=42">
+<link rel="stylesheet" href="style.css?v=47">
 </head>
 <body>
 <div id="stage"><canvas id="cv"></canvas></div>
@@ -25,6 +25,9 @@
 </div>
 <div class="hint glass" id="hint"></div>
 
+<!-- left: the animals -->
+<nav class="pets glass" id="pets"></nav>
+
 <!-- left: the stroking tool (icon, name, key); when active it shows a settings button, which opens its panel below it -->
 <nav class="tools glass" id="tools">
   <div class="tl-head" data-t="interact"></div>
@@ -39,17 +42,18 @@
     <div class="strandnote" id="tpstrandnote"></div></div>
 </div>
 
-<!-- right: what the fur shows (its trained Gaussian colours, or the mesh's texture), and the environment that lights it -->
+<!-- right: what the fur shows (its trained Gaussian colours, or the mesh's texture); the environment that lights either; the texture's own panel -->
 <div class="looks">
-  <div class="lookrow">
-    <div class="res glass"><span data-t="resolution"></span><div class="seg" id="resseg"></div></div>
-    <div class="seg glass full" id="lookseg"></div>
-  </div>
+  <div class="seg glass full" id="lookseg"></div>
   <div class="panel glass envpanel" id="envpanel">
-    <div class="ph" data-t="environment"></div>
-    <div class="envs" id="envs"></div>
-    <div class="row"><label data-t="turnEnv"></label><input id="envturn" type="range" min="-180" max="180" step="1" value="0"><span class="v" id="envturn_v">0°</span></div>
-    <div class="ph second" data-t="skinTexture"></div>
+    <button class="envhead" id="envhead"><span data-t="environment"></span><b id="envname"></b><i id="envpic"></i><svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg></button>
+    <div class="fold"><div>
+      <div class="envs" id="envs"></div>
+      <div class="row" id="envrow"><label data-t="turnEnv"></label><input id="envturn" type="range" min="-180" max="180" step="1" value="0"><span class="v" id="envturn_v">0°</span></div>
+    </div></div>
+  </div>
+  <div class="panel glass labpanel" id="labpanel">
+    <div class="lab"><b data-t="labHead"></b><span data-t="labNote"></span></div>
     <div class="seg small full" id="skinseg"></div>
   </div>
 </div>
@@ -129,7 +133,9 @@
       <div class="swatches" id="swatches"></div></div>
     <label class="chk"><input type="checkbox" id="shon" checked><span data-t="sh"></span></label>
     <label class="chk"><input type="checkbox" id="repair" checked><span data-t="repair"></span></label>
+    <label class="chk"><input type="checkbox" id="short" checked><span data-t="short"></span></label>
     <label class="chk"><input type="checkbox" id="follow" checked><span id="followlbl"></span></label>
+    <div class="bodyblock"><div class="lbl" data-t="resolution"></div><div class="seg small full" id="resseg"></div></div>
     <div class="bodyblock"><div class="lbl" data-t="quality"></div><div class="seg small full" id="qualityseg"></div></div>
     <div class="row muted fpsrow"><label data-t="fps"></label><span id="fpsv">–</span></div>
   </section>
@@ -143,6 +149,6 @@
 <div id="loading"><img class="logo big" src="assets/logo.png" alt="logo">
   <div class="lsub" data-t="subtitle"></div>
   <div class="lbar"><div id="lfill"></div></div><div id="lmsg"></div></div>
-<script type="module" src="app.js?v=77"></script>
+<script type="module" src="app.js?v=186"></script>
 </body>
 </html>

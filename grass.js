@@ -9,11 +9,12 @@
 //    rearranged when the camera or the quality changes; those left out grow thin first, those left grow a little wider.
 //  - Draw: strips, four samples per pixel, over the body's depth; the result is laid over the picture and its depth is kept, so that the
 //    fur of the paws disappears in the grass. Farther than 22 m it is the photograph's own meadow.
-import { BODY, FRAME_STRUCT } from './shaders.js?v=48';
-import { RECC_WORDS, SPLAT2 } from './shaders_infra.js?v=48';
-import { GROUND, LIGHT_STRUCT } from './shaders_light.js?v=63';
+import { BODY, FRAME_STRUCT } from './shaders.js?v=56';
+import { RECC_WORDS, SPLAT2 } from './shaders_infra.js?v=56';
+import { GROUND, LIGHT_STRUCT } from './shaders_light.js?v=101';
 
-const CELL = 0.0068, FULL = 3.4, FAR = 22, LODS = 4, MAX = 400000, MAXL = 160000, SAMPLES = 4, VERTS = 11, LEAF = 10;   // one blade per cell up to 0.6 FULL (m), then ever fewer
+export const SAMPLES = 4;
+const CELL = 0.0068, FULL = 3.4, FAR = 22, LODS = 4, MAX = 400000, MAXL = 160000, VERTS = 11, LEAF = 10;   // one blade per cell up to 0.6 FULL (m), then ever fewer
 const PLANTS = [[0.026, 9], [0.075, FAR]];                                         // clover, flowers: one place per cell (m), drawn up to (m)
 const TN = 640, REST = 0.25;                                                       // contact map: 640 x 640 cells of 7 mm around the dog; 0.25 m: free
 const NU = 2 * LODS + 2 + 4;                                                       // vec4 in the uniform buffer
@@ -317,6 +318,26 @@ fn fs(v: V) -> @location(0) vec4<f32> {
   return vec4<f32>(shown(col * light), 1.0);
 }
 `;
+// Opaque hairs (strands.js) in a picture with four samples per pixel: a line about a pixel wide meets now two, now four of them and
+// turns into a row of dots before the sky. A pixel at the edge of such hairs is smoothed with its neighbours;
+// where all around is covered nothing changes. The hairs are marked by their alpha, HAIR instead of 1.
+export const HAIR = '0.97';
+export const OUTLINE = /* wgsl */`
+struct Px { c: vec4<f32>, own: f32, hair: bool };
+fn outline(q: vec2<i32>) -> Px {
+  var c = vec4<f32>(0.0); var h = 0.0;
+  for (var i = 0; i < ${SAMPLES}; i++) { let s = textureLoad(col, q, i); let on = step(0.5, s.a); c += 0.25 * vec4<f32>(s.rgb, 1.0) * on; h += on * step(s.a, 0.985); }
+  let own = c.a; if (own > 0.99 && h == 0.0) { return Px(c, own, false); }
+  var sum = 4.0 * c;
+  for (var k = 0; k < 9; k++) {
+    if (k == 4) { continue; }
+    let d = vec2<i32>(k % 3 - 1, k / 3 - 1); let w = select(1.0, 2.0, d.x == 0 || d.y == 0);
+    for (var i = k & 1; i < ${SAMPLES}; i += 2) { let s = textureLoad(col, q + d, i); let on = step(0.5, s.a); sum += 0.5 * w * vec4<f32>(s.rgb, 1.0) * on; h += on * step(s.a, 0.985); }
+  }
+  if (h == 0.0) { return Px(c, own, false); }
+  return Px(select(sum / 16.0, mix(c, sum / 16.0, clamp(0.25 * (16.0 - sum.a), 0.0, 1.0)), own > 0.99), own, true);
+}
+`;
 // over the picture; keeps the depth of the grass alone (not the body's), against which the fur is drawn
 const LAY = /* wgsl */`
 @group(0) @binding(0) var col: texture_multisampled_2d<f32>;
@@ -330,8 +351,12 @@ struct O { @location(0) c: vec4<f32>, @builtin(frag_depth) z: f32 };
   var o: O; o.c = c; o.z = select(1.0, z, c.a > 0.49); return o;
 }
 `;
+// the same with opaque hairs in the picture: a pixel they cover in part does not hide the fur behind them, nor one where they are the only thing before far grass
+const LAYCOAT = LAY.replace('@vertex fn vs', OUTLINE + '@vertex fn vs').replace('if (c.a < 0.1) { discard; }', 'let p = outline(q); c = p.c;\n  if (c.a < select(0.1, 0.02, p.hair)) { discard; }').replace('c.a > 0.49', 'p.own > select(0.49, 0.99, p.hair)')
+  .replace('var z = 1.0;', 'var z = 1.0; var far = 0.0;').replace('z = min(z, textureLoad(deep, q, i));', 'let d = textureLoad(deep, q, i); z = min(z, d); far = max(far, d);')
+  .replace('var o: O;', 'if (p.hair && far - z > 0.002) { z = far; }      // (3 cm or so)\n  var o: O;');
 // the fur, hidden by the blades before it
-const SPLAT = (() => { const a = '1.0 - p.y * F.vp.w * 2.0, 0.0, 1.0);'; if (!SPLAT2.includes(a)) throw new Error('grass: splat position');
+export const SPLAT = (() => { const a = '1.0 - p.y * F.vp.w * 2.0, 0.0, 1.0);'; if (!SPLAT2.includes(a)) throw new Error('grass: splat position');
   return SPLAT2.replace(a, `1.0 - p.y * F.vp.w * 2.0, clamp(F.sortz.w / (F.sortz.w - F.sortz.z) * (1.0 - F.sortz.z / max(bitcast<f32>(recc[${RECC_WORDS}u * g + 2u]) - 0.004, 1e-3)), 0.0, 1.0), 1.0);`); })();
 
 export class Grass {
@@ -350,7 +375,8 @@ export class Grass {
     this.pDraw = d.createRenderPipeline({ label: 'grass', layout: 'auto', vertex: { module: g, entryPoint: 'vs' }, fragment: { module: g, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-strip' }, depthStencil: deep(true, 'less'), multisample });
     const lf = mod(DRAWLEAF, 'grass: leaves'); this.pLeaf = d.createRenderPipeline({ label: 'grass: leaves', layout: 'auto', vertex: { module: lf, entryPoint: 'vs' }, fragment: { module: lf, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-strip' }, depthStencil: deep(true, 'less'), multisample });
     const over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
-    this.pLay = d.createRenderPipeline({ label: 'grass: lay', layout: 'auto', vertex: { module: l, entryPoint: 'vs' }, fragment: { module: l, entryPoint: 'fs', targets: [{ format, blend: { color: over, alpha: over } }] }, primitive: { topology: 'triangle-list' }, depthStencil: deep(true, 'always') });
+    const lay = (l) => d.createRenderPipeline({ label: 'grass: lay', layout: 'auto', vertex: { module: l, entryPoint: 'vs' }, fragment: { module: l, entryPoint: 'fs', targets: [{ format, blend: { color: over, alpha: over } }] }, primitive: { topology: 'triangle-list' }, depthStencil: deep(true, 'always') });
+    this.pLay = lay(l); this.pLayCoat = lay(mod(LAYCOAT, 'grass and hairs: lay'));
     const f = mod(SPLAT, 'grass: fur');
     this.pFur = d.createRenderPipeline({ label: 'grass: fur', layout: 'auto', vertex: { module: f, entryPoint: 'vs' }, fragment: { module: f, entryPoint: 'fs', targets: [{ format, blend: { color: over, alpha: over } }] }, primitive: { topology: 'triangle-strip' }, depthStencil: deep(false, 'less-equal') });
     this.bgClamp = this.bind(this.pClamp, [[0, this.draw]]); this.bgTouch = this.bind(this.pTouch, [[1, this.u], [2, this.mem], [3, this.low]]); this.buf = new Float32Array(4 * NU);
@@ -370,7 +396,7 @@ export class Grass {
     this.W = W; this.H = H; for (const t of [this.col4, this.z4, this.front]) if (t) t.destroy();
     const U = GPUTextureUsage, d = this.d, format = this.r.format;
     this.col4 = d.createTexture({ size: [W, H], format, sampleCount: SAMPLES, usage: U.RENDER_ATTACHMENT | U.TEXTURE_BINDING }); this.front = d.createTexture({ size: [W, H], format: 'depth24plus', usage: U.RENDER_ATTACHMENT });
-    this.z4 = d.createTexture({ size: [W, H], format: 'depth24plus', sampleCount: SAMPLES, usage: U.RENDER_ATTACHMENT | U.TEXTURE_BINDING }); this.bgLay = this.bind(this.pLay, [[0, this.col4], [1, this.z4]]);
+    this.z4 = d.createTexture({ size: [W, H], format: 'depth24plus', sampleCount: SAMPLES, usage: U.RENDER_ATTACHMENT | U.TEXTURE_BINDING }); this.bgLay = this.bind(this.pLay, [[0, this.col4], [1, this.z4]]); this.bgLayCoat = this.bind(this.pLayCoat, [[0, this.col4], [1, this.z4]]);
   }
   // the ground that the picture can show: directions from the camera, as [first, last] angle, or null for all around
   sector(cam, fy) {
@@ -384,7 +410,8 @@ export class Grass {
     return hi - lo > 2.6 ? null : [a0 + lo, a0 + hi];
   }
   // tall: mean height (m); thin: 1 = all blades, 1.5 = the full density ends 1.5 times nearer
-  encode(enc, i, view, x, w, tall, cam, thin = 1, timing = {}, hand = null, sec = 0) {
+  // under: the undercoat (under.js), if the dog is drawn with it: its surface hides the grass then; coat: it is drawn here, with its opaque hairs
+  encode(enc, i, view, x, w, tall, cam, thin = 1, timing = {}, hand = null, sec = 0, under = null, coat = false) {
     const r = this.r, b = this.buf.fill(0), W = r.W, H = r.H, c = r.clip, full = FULL / thin; this.targets(W, H);
     const arc = this.sector(cam, 1.5 * H), [lo, hi] = arc || [-Math.PI, Math.PI];
     // cells of that size that the picture can show up to `to` metres: first cell x, y, cells in x, y
@@ -409,8 +436,8 @@ export class Grass {
     [[this.pClover, this.bgClover], [this.pFlowers, this.bgFlowers]].forEach(([p, g], k) => { ps.setPipeline(p); ps.setBindGroup(0, g[i]); ps.dispatchWorkgroups(Math.ceil(plots[k][2] / 8), Math.ceil(plots[k][3] / 8)); }); ps.setPipeline(this.pClamp); ps.setBindGroup(0, this.bgClamp); ps.dispatchWorkgroups(1); ps.end();
     const rp = enc.beginRenderPass({ colorAttachments: [{ view: this.col4.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }],
       depthStencilAttachment: { view: this.z4.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' } });
-    rp.setScissorRect(x, 0, w, H); rp.setPipeline(this.pBody); rp.setBindGroup(0, this.bgBody[i]); rp.draw(r.bodyF.length); rp.setPipeline(this.pDraw); rp.setBindGroup(0, this.bgDraw[i]); rp.drawIndirect(this.draw, 0); rp.setPipeline(this.pLeaf); rp.setBindGroup(0, this.bgLeaf[i]); rp.drawIndirect(this.draw, 16); rp.end();
+    rp.setScissorRect(x, 0, w, H); if (coat) under.coat(rp, i, true); else { rp.setPipeline(under ? under.pHide : this.pBody); rp.setBindGroup(0, (under ? under.bgHide : this.bgBody)[i]); rp.draw(r.bodyF.length); } rp.setPipeline(this.pDraw); rp.setBindGroup(0, this.bgDraw[i]); rp.drawIndirect(this.draw, 0); rp.setPipeline(this.pLeaf); rp.setBindGroup(0, this.bgLeaf[i]); rp.drawIndirect(this.draw, 16); rp.end();
     const lp = enc.beginRenderPass({ ...timing, colorAttachments: [{ view, loadOp: 'load', storeOp: 'store' }], depthStencilAttachment: { view: this.front.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' } });
-    lp.setScissorRect(x, 0, w, H); lp.setPipeline(this.pLay); lp.setBindGroup(0, this.bgLay); lp.draw(3); lp.end();
+    lp.setScissorRect(x, 0, w, H); lp.setPipeline(coat ? this.pLayCoat : this.pLay); lp.setBindGroup(0, coat ? this.bgLayCoat : this.bgLay); lp.draw(3); lp.end();
   }
 }
