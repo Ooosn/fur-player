@@ -1,6 +1,6 @@
 // Page logic: loading, interface, camera, interaction tools, frame loop. GPU work is in renderer.js, names and defaults
 // in config.js.
-import { FurRenderer } from './renderer.js?v=146';
+import { FurRenderer } from './renderer.js?v=149';
 import { Orbit, sub, norm, add, scl } from './camera.js?v=23';
 import * as C from './config.js?v=60';
 import { segment } from './ui.js?v=5';
@@ -473,7 +473,7 @@ function resetCamera() {
 // the undercoat's files (8 MB), fetched when it is first wanted
 async function loadUnder() {
   const r = rnd, dir = r.dir; if (r.underAsked || !r.lt) return; r.underAsked = true;
-  const get = async (n) => (await fetch(`${dir}light/${n}?v=31`)).blob(), bmp = async (n) => createImageBitmap(await get(`under_${n}.webp`), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  const get = async (n) => (await fetch(`${dir}light/${n}?v=32`)).blob(), bmp = async (n) => createImageBitmap(await get(`under_${n}.webp`), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
   const names = ['hair', 'trained', ...Object.keys(r.lt.skins)], [shape, ...maps] = await Promise.all([get('under.bin').then((b) => b.arrayBuffer()), ...names.map(bmp)]);
   if (r !== rnd) return;                                      // another animal by now
   r.initUnder({ shape, ...Object.fromEntries(names.map((n, i) => [n, maps[i]])) }); dirty = true;

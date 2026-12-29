@@ -11,7 +11,7 @@
 //    fur of the paws disappears in the grass. Farther than 22 m it is the photograph's own meadow.
 import { BODY, FRAME_STRUCT } from './shaders.js?v=56';
 import { RECC_WORDS, SPLAT2 } from './shaders_infra.js?v=56';
-import { GROUND, LIGHT_STRUCT } from './shaders_light.js?v=101';
+import { GROUND, LIGHT_STRUCT } from './shaders_light.js?v=104';
 
 export const SAMPLES = 4;
 const CELL = 0.0068, FULL = 3.4, FAR = 22, LODS = 4, MAX = 400000, MAXL = 160000, VERTS = 11, LEAF = 10;   // one blade per cell up to 0.6 FULL (m), then ever fewer

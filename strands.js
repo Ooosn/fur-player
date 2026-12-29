@@ -12,8 +12,8 @@
 //  - The skin hides them, not the raised undercoat (`PUSH`, under.js): a hair cut off where it leaves the undercoat is a loose spike.
 //  - Full-length opaque hairs without Gaussians were tried first: hard, wiry outline, and a third more flicker.
 import { FRAME_STRUCT } from './shaders.js?v=56';
-import * as SL from './shaders_light.js?v=101';
-import { SAMPLES, HAIR } from './grass.js?v=109';
+import * as SL from './shaders_light.js?v=104';
+import { SAMPLES, HAIR } from './grass.js?v=112';
 
 const POINTS = 5, MAX = 320000, VERTS = 2 * POINTS - 1;
 const MINPX = '1.3', CUT = '0.75', CALM = '0.6';      // width at least (px); where they end (part of the length); how far a hair's colour goes to its neighbours'

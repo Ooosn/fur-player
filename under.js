@@ -5,9 +5,9 @@
 // and at the outline (STRANDS_LIT, STRANDS_OUTER); what lies below the undercoat is not drawn.
 import { BODY, GSTATE } from './shaders.js?v=56';
 import { RECC_WORDS, SPLAT2 } from './shaders_infra.js?v=56';
-import * as SL from './shaders_light.js?v=101';
-import { SAMPLES, OUTLINE, SPLAT as SPLAT_GRASS } from './grass.js?v=109';
-import { Hairs } from './strands.js?v=52';
+import * as SL from './shaders_light.js?v=104';
+import { SAMPLES, OUTLINE, SPLAT as SPLAT_GRASS } from './grass.js?v=112';
+import { Hairs } from './strands.js?v=55';
 
 const head = BODY.slice(0, BODY.indexOf('fn skinned')).replace('@group(0) @binding(5) var<storage, read> brgb: array<u32>;', /* wgsl */`@group(0) @binding(5) var<storage, read> corner: array<u32>;
 @group(0) @binding(6) var<storage, read> bn: array<u32>;

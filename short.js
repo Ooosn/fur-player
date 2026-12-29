@@ -4,7 +4,7 @@
 // The three hairs are among those drawn at every quality level: nothing more is simulated for them.
 // Not at the two lowest levels: these have an undercoat of their own (under.js, strands.js).
 import { GSTATE, STRANDS, STRAND_STRIDE } from './shaders.js?v=56';
-import * as SL from './shaders_light.js?v=101';
+import * as SL from './shaders_light.js?v=104';
 
 const LONG = '0.4', WIDE = '0.45', THIN = '0.65';      // length and width against the hairs around them; the least half width drawn (px): a thinner one is drawn fainter
 const cut = (s, a, b) => { const i = s.indexOf(a), j = s.indexOf(b, i); if (i < 0 || j < 0) throw new Error('short: ' + a); return s.slice(i, j); };

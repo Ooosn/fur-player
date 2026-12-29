@@ -2,10 +2,10 @@
 // regions, each with its own view: fur render, Gaussians or kernels). No DOM here.
 import * as S from './shaders.js?v=56';
 import * as S2 from './shaders_infra.js?v=56';
-import * as SL from './shaders_light.js?v=101';
-import { Grass } from './grass.js?v=109';
-import { Under } from './under.js?v=70';
-import { Short } from './short.js?v=13';
+import * as SL from './shaders_light.js?v=104';
+import { Grass } from './grass.js?v=112';
+import { Under } from './under.js?v=73';
+import { Short } from './short.js?v=16';
 import { rebuild } from './dyn.js?v=24';
 import { SKIN_DEFAULT } from './skin.js?v=24';
 import { prepareClip } from './clip.js?v=2';
@@ -294,7 +294,7 @@ export class FurRenderer {
     const nv = f.bounce.byteLength / 8, sr = Math.ceil(nv / 256), sq = new Int8Array(2048 * sr), seen = tex([512, sr], 'rgba8snorm', TU.TEXTURE_BINDING | TU.COPY_DST);
     sq.set(new Int8Array(f.bounce)); dev.queue.writeTexture({ texture: seen }, sq, { bytesPerRow: 2048 }, [512, sr]);
     const both = TU.TEXTURE_BINDING | TU.STORAGE_BINDING;
-    this.lt = { seen, hairs, coat, own: !!f.coat, first: f.info.textures[0], skins: Object.fromEntries(Object.entries(f.textures).map(([k, b]) => [k, picture(b)])), eyes: picture(f.eyes),
+    this.lt = { seen, hairs, coat, own: !!f.coat, eyesTrained: f.info.eyes_trained, first: f.info.textures[0], skins: Object.fromEntries(Object.entries(f.textures).map(([k, b]) => [k, picture(b)])), eyes: picture(f.eyes),
       corner: this.mk(new Uint32Array(f.body_uv)), bn: this.mk(new Uint32Array(f.body_n)), grid: this.empty(LM * LM * 8),
       z: tex([LM, LM], 'r32float', TU.TEXTURE_BINDING | TU.RENDER_ATTACHMENT), depth: tex([LM, LM], 'depth24plus', TU.RENDER_ATTACHMENT),
       half: tex([LM, LM], 'rgba16float', both), map: tex([LM, LM], 'rgba16float', both),
@@ -388,7 +388,7 @@ export class FurRenderer {
     for (let k = 0; k < 24; k++) { const Y = at(Math.cos(k * Math.PI / 12), Math.sin(k * Math.PI / 12), 0); low = Math.min(low, lum([0, 1, 2].map((i) => Y.reduce((t, v, q) => t + v * air[q][i], 0)))); }
     const even = Math.max(0, (L.least - low / mean) / (1 - low / mean));
     air.forEach((v, i) => f.set(v.map((x, k) => x * (1 - even) + (i ? 0 : even * all[k] / 0.282095)), 100 + 4 * i));
-    f[63] = L.hard * (1 - even); f[67] = L.floor; f[103] = L.face; f[55] = L.glint;
+    f[63] = L.hard * (1 - even); f[67] = L.floor; f[103] = L.face; f[55] = L.glint; f[111] = L.eyesTrained ? 1 : 0;
     // light and dark within the coat (furlight, tufts), by as much as the light comes from one side: how deep a hair lies, how it lies to the sun, its tuft
     const led = 0.5 * lum(E.key) / (0.5 * lum(E.key) + 0.282095 * lum(E.sh[0])); f[51] = L.deep * led; f[59] = L.lay * led; f[107] = L.tufts * led;
     this.device.queue.writeBuffer(L.u, 0, L.buf);
