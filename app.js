@@ -1,8 +1,8 @@
 // Page logic: loading, interface, camera, interaction tools, frame loop. GPU work is in renderer.js, names and defaults
 // in config.js.
-import { FurRenderer } from './renderer.js?v=151';
+import { FurRenderer } from './renderer.js?v=152';
 import { Orbit, sub, norm, add, scl } from './camera.js?v=23';
-import * as C from './config.js?v=61';
+import * as C from './config.js?v=62';
 import { segment } from './ui.js?v=5';
 import { SKIN_DEFAULT } from './skin.js?v=24';
 
@@ -63,10 +63,10 @@ async function loadAsset({ dir }, report, signal) {
   // the body's textures and what the light needs (tools/player.py, tools/envs.py)
   const bin = (n) => fetchBin(`${n === 'env' ? 'light/' : LIGHT}${n}.bin`, onBytes, signal);
   const bmp = async (n) => createImageBitmap(new Blob([await fetchBin(`${n.startsWith('env_') ? 'light/' : LIGHT}${n}.png`, onBytes, signal)], { type: 'image/png' }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-  const [coat, hairs, body_uv, body_n, bounce, env, eyes, ...pics] = await Promise.all([info.coat ? bin('coat') : null, bin('hairs'), bin('body_uv'), bin('body_n'), bin('bounce'), bin('env'), bmp('eyes'),
+  const [coat, hairs, body_uv, body_n, bounce, env, eyes, learnedFace, ...pics] = await Promise.all([info.coat ? bin('coat') : null, bin('hairs'), bin('body_uv'), bin('body_n'), bin('bounce'), bin('env'), bmp('eyes'), manifest.animal === 'shiba' ? bmp('face') : null,
     ...info.textures.map(bmp), ...info.envs.map((e) => bmp(`env_${e.id}`)), worker(), worker(), worker(), worker()]);
   const n = info.textures.length;
-  return { dir, manifest, files, light: { info, coat, hairs, body_uv, body_n, bounce, env, eyes, textures: Object.fromEntries(info.textures.map((t, k) => [t, pics[k]])),
+  return { dir, manifest, files, light: { info, coat, hairs, body_uv, body_n, bounce, env, eyes, learnedFace, textures: Object.fromEntries(info.textures.map((t, k) => [t, pics[k]])),
     pictures: Object.fromEntries(info.envs.map((e, k) => [e.id, pics[n + k]])) } };
 }
 
@@ -488,6 +488,7 @@ async function loadUnder() {
 }
 function sizeCanvas() {
   let lvl = QUALITY[st.quality === 'auto' ? st.level : +st.quality];
+  if (lvl.under && rnd.man.animal === 'shiba') lvl = lvl.bare; // Its trained short fibres supply the undercoat at all levels.
   if (lvl.under && !(rnd.under && st.body === 'fur')) { if (!rnd.under) loadUnder(); lvl = lvl.bare; }        // until its files are here
   const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * C.RESOLUTIONS.find((r) => r.id === st.res).scale;
   const cv = $('cv');

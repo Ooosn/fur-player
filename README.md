@@ -1,11 +1,8 @@
 # Fur player
 
-Real-time player for two reconstructed coats, a dog and a cat: 600,000 fur strands each, drawn as 7 to 8 million
-strand-aligned 3D Gaussians, with live fur dynamics, motion-captured motions and a stroking tool. The fur shows either
-the colours its Gaussians were trained with, or the texture of the body mesh; both can be lit by an environment map
-that can be exchanged and turned. It runs in the browser with WebGPU (Chrome or Edge
-113 or later, Safari 26 or later; a desktop GPU is recommended). The page loads about 256 MB of data for the
-dog, and about 247 MB more when the cat is chosen.
+Real-time WebGPU player for a Border Collie, a cat and a black Shiba Inu. Each pet has about 600,000 outer hairs with live dynamics, motion-captured actions and a stroking tool. The Shiba also has 600,000 short undercoat hairs that follow the outer coat. Choose the trained Gaussian colours or a body texture, then switch and rotate the environment light.
+
+A desktop GPU is recommended. The player loads the Collie by default and fetches other pets when selected. [Open the Shiba directly](https://ooosn.github.io/fur-player/?pet=shiba&motion=trot).
 
 To run it locally, serve this folder, for example `python -m http.server 8000`, and open http://localhost:8000/.
 

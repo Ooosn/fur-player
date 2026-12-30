@@ -167,6 +167,7 @@ export const TOOLS = [
 export const PETS = [
   { id: 'collie', dir: '', zh: '边牧', en: 'Collie', picture: 'assets/pet_collie.jpg' },
   { id: 'cat', dir: 'pets/cat/', zh: '小猫', en: 'Cat', picture: 'assets/pet_cat.jpg' },
+  { id: 'shiba', dir: 'pets/shiba/', zh: '黑柴', en: 'Shiba', picture: 'assets/pet_shiba.png' },
 ];
 // what the fur shows: the colours its Gaussians were trained with, or the texture of the mesh under an environment map
 export const LOOKS = [

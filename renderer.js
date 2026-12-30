@@ -1,11 +1,28 @@
 // Everything on the GPU: buffers, pipelines, the guide dynamics, and one frame of drawing (one or two screen
 // regions, each with its own view: fur render, Gaussians or kernels). No DOM here.
 import * as S from './shaders.js?v=56';
+// SH0 learns the visible eye and nose texture in the skin atlas. Sample it on
+// the animated mesh, at the regular body depth, before the coat is drawn.
+function faceBody(source, lit) {
+  const code = source.replace('struct VOut {', `
+@group(0) @binding(7) var<storage, read> faceCorner: array<u32>;
+@group(0) @binding(8) var faceTex: texture_2d<f32>;
+@group(0) @binding(9) var faceSampler: sampler;
+struct VOut { @location(6) faceUV: vec2<f32>,`)
+    .replace('var o: VOut;', 'var o: VOut; o.faceUV = unpack2x16unorm(faceCorner[vi]);');
+  const at = 'let feature = textureSampleLevel(faceTex, faceSampler, v.faceUV, 0.0); ';
+  if (lit) return code.replace('let c = trained_(v.own) * shade;', at +
+    'let c = mix(trained_(v.own) * shade, trained_(feature.rgb) * (0.35 + 0.65 * shade), feature.a);');
+  return code.replace('o.col = vec4<f32>(v.col, 1.0);', at +
+    'o.col = vec4<f32>(mix(v.col, feature.rgb, select(0.0, feature.a, F.under == 1u)), 1.0);');
+}
+const faceEntries = (lt) => lt?.learnedFace ? [[7, lt.corner], [8, lt.learnedFace], [9, lt.sampler]] : [];
+
 import * as S2 from './shaders_infra.js?v=56';
 import * as SL from './shaders_light.js?v=105';
 import { Grass } from './grass.js?v=113';
 import { Under } from './under.js?v=74';
-import { Short } from './short.js?v=17';
+import { Short } from './short.js?v=18';
 import { rebuild } from './dyn.js?v=24';
 import { SKIN_DEFAULT } from './skin.js?v=24';
 import { prepareClip } from './clip.js?v=2';
@@ -242,7 +259,7 @@ export class FurRenderer {
     const depth = (write, compare) => ({ format: 'depth24plus', depthWriteEnabled: write, depthCompare: compare });
     const premul = { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
       alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
-    const bodyMod = mod(S.BODY, 'body'), backMod = mod(S.BACKDROP, 'backdrop'), splatMod = mod(S.SPLAT, 'splat'), linesMod = mod(S.LINES, 'lines');
+    const bodyMod = mod(this.man.animal === 'shiba' ? faceBody(S.BODY, false) : S.BODY, 'body'), backMod = mod(S.BACKDROP, 'backdrop'), splatMod = mod(S.SPLAT, 'splat'), linesMod = mod(S.LINES, 'lines');
     const rp = (label, module, vs, fs, targets, topology, ds) => device.createRenderPipeline({ label, layout: 'auto',
       vertex: { module, entryPoint: vs }, fragment: { module, entryPoint: fs, targets }, primitive: { topology, cullMode: 'none' }, depthStencil: ds });
     this.pBg = rp('bg', backMod, 'vs_bg', 'fs_bg', [{ format }, { format: 'r32float' }], 'triangle-list', depth(false, 'always'));
@@ -298,7 +315,7 @@ export class FurRenderer {
     const nv = f.bounce.byteLength / 8, sr = Math.ceil(nv / 256), sq = new Int8Array(2048 * sr), seen = tex([512, sr], 'rgba8snorm', TU.TEXTURE_BINDING | TU.COPY_DST);
     sq.set(new Int8Array(f.bounce)); dev.queue.writeTexture({ texture: seen }, sq, { bytesPerRow: 2048 }, [512, sr]);
     const both = TU.TEXTURE_BINDING | TU.STORAGE_BINDING;
-    this.lt = { seen, hairs, coat, own: !!f.coat, eyesTrained: f.info.eyes_trained, first: f.info.textures[0], skins: Object.fromEntries(Object.entries(f.textures).map(([k, b]) => [k, picture(b)])), eyes: picture(f.eyes),
+    this.lt = { learnedFace: f.learnedFace ? picture(f.learnedFace) : null, seen, hairs, coat, own: !!f.coat, eyesTrained: f.info.eyes_trained, first: f.info.textures[0], skins: Object.fromEntries(Object.entries(f.textures).map(([k, b]) => [k, picture(b)])), eyes: picture(f.eyes),
       corner: this.mk(new Uint32Array(f.body_uv)), bn: this.mk(new Uint32Array(f.body_n)), grid: this.empty(LM * LM * 8),
       z: tex([LM, LM], 'r32float', TU.TEXTURE_BINDING | TU.RENDER_ATTACHMENT), depth: tex([LM, LM], 'depth24plus', TU.RENDER_ATTACHMENT),
       half: tex([LM, LM], 'rgba16float', both), map: tex([LM, LM], 'rgba16float', both),
@@ -325,7 +342,7 @@ export class FurRenderer {
     L.pStr = cp(SL.STRANDS_LIT, 'strands lit'); L.pCast = cp(SL.CAST, 'light: hairs'); L.pGather = cp(SL.GATHER, 'light: gather'); L.pGather2 = cp(SL.GATHER2, 'light: gather 2');
     L.pDepth = rp(SL.BODY_DEPTH, 'light: body', [{ format: 'r32float' }], true, 'less');
     L.pBody = rp(SL.BODY_LIT, 'body lit', [{ format }, { format: 'r32float' }], true, 'less-equal');
-    L.pBodyOwn = rp(SL.BODY_OWN, 'body lit, trained colours', [{ format }, { format: 'r32float' }], true, 'less-equal');
+    L.pBodyOwn = rp(L.learnedFace ? faceBody(SL.BODY_OWN, true) : SL.BODY_OWN, 'body lit, trained colours', [{ format }, { format: 'r32float' }], true, 'less-equal');
     L.pSky = rp(SL.SKY, 'environment', [{ format }, { format: 'r32float', writeMask: 0 }], false, 'always');
     L.bgGather = this.bg(L.pGather, [[0, L.u], [1, L.grid], [2, L.z], [3, L.half]]);
     L.bgGather2 = this.bg(L.pGather2, [[0, L.half], [1, L.map]]);
@@ -348,7 +365,7 @@ export class FurRenderer {
       [8, this.texZ], [9, this.bSOut], [10, L.u], [11, L.hairs], [12, skin], [13, L.map], [16, E.gloss], [17, L.round], [19, L.coat], [20, L.seen]]));
     L.bgBody = [0, 1].map((i) => this.bind(L.pBody, [[0, this.bFrame[i]], [1, J], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [5, L.corner], [6, L.bn], [10, L.u], [12, skin],
       [13, L.map], [14, L.sampler], [15, L.eyes], [16, E.gloss], [17, L.round], [20, L.seen]]));
-    L.bgBodyOwn = [0, 1].map((i) => this.bind(L.pBodyOwn, [[0, this.bFrame[i]], [1, J], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [5, this.bBodyRgb], [6, L.bn], [10, L.u], [13, L.map], [14, L.sampler], [20, L.seen]]));
+    L.bgBodyOwn = [0, 1].map((i) => this.bind(L.pBodyOwn, [[0, this.bFrame[i]], [1, J], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [5, this.bBodyRgb], ...faceEntries(L), [6, L.bn], [10, L.u], [13, L.map], [14, L.sampler], [20, L.seen]]));
     if (this.grass) this.grass.groups();
     if (this.under) this.under.groups();
     if (this.short) this.short.groups();
@@ -497,7 +514,7 @@ export class FurRenderer {
       { binding: 6, resource: { buffer: this.bGst } }, { binding: 7, resource: { buffer: this.bSdfT } },
       { binding: 8, resource: { buffer: this.bSdfB } }, { binding: 9, resource: { buffer: this.bSdfU } }] });
     c.bgRot = bg(this.pRot, [[0, this.bRV], [3, this.bGstatic], [4, this.bGst]]);
-    c.bgBody = [0, 1].map((i) => bg(this.pBody, [[0, this.bFrame[i]], [1, bJoints], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [5, this.bBodyRgb]]));
+    c.bgBody = [0, 1].map((i) => this.bind(this.pBody, [[0, this.bFrame[i]], [1, bJoints], [2, this.bBodyV], [3, this.bBodyJ], [4, this.bBodyF], [5, this.bBodyRgb], ...faceEntries(this.lt)]));
     c.bgLines = [0, 1].map((i) => bg(this.pLines, [[0, this.bFrame[i]], [1, bJoints], [2, this.bGjoints], [3, this.bGstatic], [4, this.bGst]]));
     this.makeStrandBG();
     this.makeStrandDynBG();
@@ -912,7 +929,7 @@ export class FurRenderer {
     f[20] = g[0]; f[21] = g[1]; f[22] = g[2]; f[23] = (this.satDeg ?? 30) * deg;
     f[24] = (p.floor_give_deg ?? 0) * deg; f[25] = p.velocity_correction ?? 1; f[26] = Math.min(0.9, 0.45 * v); f[27] = 0.6 * v;
     f[28] = G.lo[0]; f[29] = G.lo[1]; f[30] = G.lo[2]; f[31] = G.cell;
-    u[32] = G.dims[0]; u[33] = G.dims[1]; u[34] = G.dims[2]; u[35] = Math.min(0xffffffff, Math.ceil((this.dens ?? 1) * 0x100000000));
+    u[32] = G.dims[0]; u[33] = G.dims[1]; u[34] = G.dims[2]; u[35] = this.man.animal === 'shiba' ? 0xffffffff : Math.min(0xffffffff, Math.ceil((this.dens ?? 1) * 0x100000000));
     this.device.queue.writeBuffer(this.bSD, 0, this.sdBuf);
   }
   // one step of the strands over the time since the last picture (n substeps, not a whole number); returns whether the strands read their rotation

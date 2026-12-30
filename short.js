@@ -65,6 +65,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   pts[2u * n] = vec4<f32>(P, a.w * ${WIDE}); pts[2u * n + 1u] = vec4<f32>(P + tip, bitcast<f32>(pack4x8unorm(vec4<f32>(col, 0.0))));
 }
 `;
+// For a trained undercoat, keep the exported rest vector, thickness and length jitter.
+// Blend the current bends of its three parents at the mean of the lower arc.
+const trainedPlace = () => {
+  const start = PLACE.indexOf('  let ang = length(fr);'), end = PLACE.indexOf('@compute', start);
+  return (PLACE.slice(0, start) + '  return fr;\n}\n' + PLACE.slice(end))
+    .replaceAll('3u * n', '4u * n')
+    .replace('let rest = w.x * lower', 'let bend = w.x * lower')
+    .replace('let tip = rmul(M, rest);', `
+  let strand = data[4u * n + 3u];
+  let u0 = clamp(strand.w, 0.0, 1.0);
+  let ang = length(bend);
+  let rest = rodrigues(bend / max(ang, 1e-12), ang * 1.5 * u0 * (1.0 - u0 / 3.0), strand.xyz);
+  let tip = rmul(M, rest);`)
+    .replace('a.w * ' + WIDE, 'a.w');
+};
 const DRAW = cut(STRANDS, 'struct Frame', '@group(0)') + /* wgsl */`
 @group(0) @binding(0) var<uniform> F: Frame;
 @group(0) @binding(1) var<storage, read> pts: array<vec4<f32>>;
@@ -88,9 +103,9 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
 `;
 export class Short {
   constructor(r, file) {
-    this.r = r; const dev = r.device, B = GPUBufferUsage, over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }; this.count = file.byteLength / 48; this.data = r.mk(new Float32Array(file));
+    this.r = r; const dev = r.device, B = GPUBufferUsage, over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }; const trained = r.man.files.short.shape[1] === 16; this.count = file.byteLength / (trained ? 64 : 48); this.data = r.mk(new Float32Array(file));
     const mod = (code, label) => { const m = dev.createShaderModule({ code, label }); m.getCompilationInfo().then((info) => { for (const x of info.messages) if (x.type === 'error') console.error(label, x.lineNum, x.message); }); return m; };
-    this.pPlace = dev.createComputePipeline({ label: 'short hairs: place', layout: 'auto', compute: { module: mod(PLACE, 'short hairs: place'), entryPoint: 'main' } });
+    this.pPlace = dev.createComputePipeline({ label: 'short hairs: place', layout: 'auto', compute: { module: mod(trained ? trainedPlace() : PLACE, 'short hairs: place'), entryPoint: 'main' } });
     const m = mod(DRAW, 'short hairs');
     this.pDraw = dev.createRenderPipeline({ label: 'short hairs', layout: 'auto', vertex: { module: m, entryPoint: 'vs' }, fragment: { module: m, entryPoint: 'fs', targets: [{ format: r.format, blend: { color: over, alpha: over } }] },
       primitive: { topology: 'triangle-list', cullMode: 'none' }, depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' } });
@@ -98,7 +113,7 @@ export class Short {
   }
   groups() {
     const r = this.r, L = r.lt, two = (f) => [0, 1].map(f);
-    this.bgPlace = two((i) => r.bind(this.pPlace, [[0, r.bFrame[i]], [1, r.clip.bJoints], [2, r.bStrand], [3, r.bGauss], [4, r.bGst], [5, this.data], [6, this.pts[i]], [8, r.texZ], [9, r.bSOut],
+    this.bgPlace = two((i) => r.bind(this.pPlace, [[0, r.bFrame[i]], [1, r.clip.bJoints], [2, r.bStrand], ...(r.man.files.short.shape[1] === 16 ? [] : [[3, r.bGauss]]), [4, r.bGst], [5, this.data], [6, this.pts[i]], [8, r.texZ], [9, r.bSOut],
       [10, L.u], [11, L.hairs], [12, L.skins[L.skin]], [13, L.map], [16, L.envs[L.env].gloss], [17, L.round], [19, L.coat], [20, L.seen]]));
     this.bgDraw = two((i) => r.bind(this.pDraw, [[0, r.bFrame[i]], [1, this.pts[i]], [8, r.texZ]]));
   }
